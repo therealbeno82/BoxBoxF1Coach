@@ -343,18 +343,17 @@ feel.
 - **Update Rate:** a saved rate below 200 Hz is raised to 200 once (4.1's default was 90).
   Saved **profiles** keep the rate they were saved with, so check Update Rate after loading
   an old profile.
-- **Frame Interpolation:** starts on **Cubic**.
+
+**Coming from 4.2?** The **Damper** slider is gone, and the app no longer adds a damper of
+its own (4.2 added one at 100% unless you turned it down). If the wheel now feels too free,
+add damping in your wheel base's software, or turn on **Speed Damping** in the EFFECTS panel.
 
 **The new settings**
 
 | Setting (group) | Default | What it does | When to change it |
 |---|---|---|---|
-| **Frame Interpolation** (Reconstruction) | Cubic | How the force is drawn between the game's frames. *Linear* joins them with straight lines, which leaves a small kink in the force at every frame, 60 times a second. *Cubic* draws a smooth curve through the last four frames that still passes exactly through each one and never overshoots. | Leave it on Cubic. Switching to Linear for a few laps is the quickest way to feel what Cubic does. |
-| **Reconstruction Delay** (Reconstruction) | 0.5 frame (≈ 8 ms) | How far behind the newest frame the wheel is drawn. At 0.5 the last half-frame is predicted; nearer 1.0 the curve always has a real frame on both sides. | Raise towards 0.75–1.0 if there's still grain after the rest of this guide. Each step adds delay. The **Est. chain latency** readout below it shows the total. |
 | **Update Rate** (Output) | 200 Hz | How often the wheel receives a new force, independent of the game's 60 Hz. | 200–360 Hz for direct drive. Lower it if a belt or gear wheel drops force at high rates. |
-| **Slew Limit** (Output) | 0 (off) | Caps how fast the force can change, in full-scale per second. It removes fast, small grain but leaves steady force and weight alone. | Try it **before** Smoothing. Start around **5/s** and raise it until the grain calms. Lower it if real kerb strikes and snaps start to feel slow. |
 | **Smoothing** (Output) | 15% | A low-pass filter on the force. It is now two gentle stages instead of one, so it removes more grain for the same delay and never overshoots. | Lower it for a crisper wheel, raise it to calm oscillation. It costs up to ~40 ms of delay at maximum, and it softens detail along with grain. |
-| **Damper** (Output) | 100% | The friction effect your wheel base adds as it turns. Some direct-drive bases render it coarsely at low speed, which feels like notches around centre. | Set it to **0** to rule it out if the centre feels notchy or grainy. |
 
 **A tuning order for a grainy or notchy wheel.** Change one thing at a time and drive the
 same corners after each change.
@@ -364,11 +363,13 @@ same corners after each change.
      packets are being lost on the network.
    - **Knot Clock** should read **GAME**. *ARRIVAL* is normal in demo mode and for a moment
      after a session change; if it stays on ARRIVAL while you drive, report it.
-2. **Frame Interpolation → Cubic.**
-3. **Damper → 0.** If that fixes it, the grain was your base's damper. Leave it low.
-4. **Slew Limit → 5/s**, then adjust.
-5. Only then raise **Smoothing**.
-6. Still grainy? Raise **Reconstruction Delay** towards 1.0.
+2. **Rule out damping.** Switch off Speed Damping and Braking on Base if they are on, and
+   lower the damping in your wheel base's own software. If that fixes it, the grain was the
+   base rendering its damper.
+3. Only then raise **Smoothing**. The **Est. chain latency** readout under it shows what
+   each step costs. Its first term, *frames* (~8 ms), is fixed by the game sending only 60
+   frames a second; any wheel fed by the game pays it. Smoothing and Update Rate are the
+   parts you control.
 
 **Simucube 2 owners:**
 - Keep the base's Reconstruction Filter low (0–1); the app is already doing that job.
