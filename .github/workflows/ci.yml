@@ -1,0 +1,90 @@
+# ─── CI ───────────────────────────────────────────────────────────────────────
+# The repo has Rust unit tests, JS tests under tests/ and a pure-maths camera
+# check, and nothing was running them on a push. Three jobs, split by what they need
+# rather than by language: the web job needs Node, the core job needs a Windows
+# toolchain, and the Android job needs a cross target but no NDK.
+#
+# Deliberately NOT here: `npm run tauri:build`. A full NSIS build on every push is
+# a long job, and the thing it would catch that nothing else does — a CSP mistake,
+# which only shows in the packaged exe — belongs to cutting a release, not to
+# every commit.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:   # so the workflow can be exercised without a dummy commit
+
+jobs:
+  web:
+    name: Web (tests, camera check, build)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24          # matches the dev environment
+          cache: npm
+
+      # `npm ci` rather than `install`: the lockfile is committed, and CI should
+      # fail on a drifted lockfile rather than quietly resolving around it.
+      - run: npm ci
+
+      # Pure modules under src/lib, via node --test. No framework.
+      - run: npm test
+
+      # Asserts the T-Cam's three.js camera and its hand-written 2D projection are
+      # the same camera to sub-pixel agreement. Pure arithmetic — no WebGL, no
+      # browser — so it runs here like any other test.
+      - run: node scripts/check-tcam-camera.mjs
+
+      # `prebuild` stages the ORT wasm out of node_modules, so this must follow
+      # npm ci. Note CI has no public/kokoro/ (gitignored, ~97 MB): the weights are
+      # fetched at runtime by path and never imported at build time, so Vite simply
+      # has nothing to copy.
+      - run: npm run build
+
+  core:
+    name: Rust core (Windows)
+    # Windows, not Linux, for two reasons: it is the primary target, and the
+    # high-resolution-timer test in ffb/engine.rs is #[cfg(windows)] — on a Linux
+    # runner it would silently skip and the job would still go green.
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      # The first run builds SDL2 from source (bundled + static-link; CMake and
+      # MSVC are both preinstalled on this runner), so expect a slow first green.
+      # The cache makes every later run fast.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - run: cargo test --lib
+        working-directory: src-tauri
+
+  android-core:
+    name: Rust core (Android target check)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          key: android
+
+      # `check`, not `build`: it never links, so this needs no NDK. The SDL2
+      # dependency is already gated off Android in Cargo.toml, so what is checked
+      # here is exactly the core the Android build compiles.
+      - run: cargo check --target aarch64-linux-android
+        working-directory: src-tauri

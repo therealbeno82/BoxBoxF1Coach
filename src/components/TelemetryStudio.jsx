@@ -104,6 +104,11 @@ const steerDir = (v) => (v == null || Number.isNaN(v) ? "" : v < -2 ? "L" : v > 
 const ersName = (v) => ERS_MODES[Math.round(clamp(v ?? 0, 0, 3))] || "None";
 const fmtDt = (v) => (typeof v === "number" && Number.isFinite(v)
   ? `${v > 0.0005 ? "+" : v < -0.0005 ? "−" : ""}${Math.abs(v).toFixed(2)}` : "—");
+// Front limit as a share of the grip: 1.0 → "100%".
+const fmtLim = (v) => (typeof v === "number" && Number.isFinite(v) ? `${Math.round(v * 100)}%` : "—");
+// The Front grip channel's colour — the Coach Log's GRIP card uses the same pink
+// (lib/coach/coachLog.js), so the card and the trace it points at read as one.
+const GRIP_COLOR = "#ff6ad5";
 
 // The driven lap's samples with a `delta` channel: seconds behind (+) or ahead (−)
 // of the reference at the same lap distance — the running gap, i.e. MoTeC's time
@@ -134,6 +139,9 @@ const valStyle = (color, size = 12) => ({ fontFamily: FONT.mono, fontSize: size,
 // dynamic value in the `scales` memo. `values` renders the top-right readout —
 // one `fmt` per channel, called TWICE (driven sample, then reference sample) so
 // the grey ref figure sits directly under its driven counterpart.
+// `noDataKey` names a channel older laps may not carry: with `noDataHint` the
+// panel says so when neither lap has it; with `hideWithoutData` the panel AND its
+// chip are left out instead, for a channel most laps will never have.
 // `ctx` = { units, uLabel, tempUnits, tLabel }.
 const PANELS = [
   {
@@ -186,6 +194,26 @@ const PANELS = [
     ],
     values: [
       { color: C.green, fmt: (s) => <>{steerMag(s?.steer)} <span style={{ color: C.textDim }}>{steerDir(s?.steer)}</span></> },
+    ],
+  },
+  {
+    // How close the front tyres ran to their grip: slip angle ÷ the angle at the
+    // learned tyre curve's peak. Under the steering trace because the two read
+    // together — lock going on while this sits past the midline is lock that
+    // scrubs instead of turning. 0–200% with the midline at 100%, the limit.
+    // Only laps the core could learn the tyre for carry it (not Android, not
+    // demo, not anything recorded before the channel), so it hides outright
+    // rather than parking a "no data" panel in nearly every lap's stack.
+    id: "grip", flex: 1, chip: { label: "Grip", color: GRIP_COLOR },
+    labelColor: GRIP_COLOR,
+    labelContent: () => (<>Front grip · % of limit <span style={{ color: C.textDim }}>(mid = 100)</span></>),
+    midline: true,
+    noDataKey: "frontLimit", noDataHint: "no grip data for this lap", hideWithoutData: true,
+    channels: [
+      { key: "frontLimit", min: 0, max: 2, stroke: GRIP_COLOR, width: 2, join: true, refStroke: GRIP_COLOR, refOpacity: 0.5 },
+    ],
+    values: [
+      { color: GRIP_COLOR, size: 13, fmt: (s) => fmtLim(s?.frontLimit) },
     ],
   },
   {
@@ -391,7 +419,6 @@ export default function TelemetryStudio({
   // Absent prop (or an id missing from it) means visible — the studio works
   // standalone and future registry ids default on.
   const isVisible = (id) => !visibleTraces || visibleTraces[id] !== false;
-  const visiblePanels = PANELS.filter((pn) => isVisible(pn.id));
 
   // Panels whose data may simply not exist on older laps (noDataKey): true when
   // neither lap carries the key, so the panel shows its hint instead of nothing.
@@ -404,6 +431,11 @@ export default function TelemetryStudio({
     }
     return out;
   }, [compareSamples, referenceSamples]);
+  // The panels this lap pair can show at all — chips included. A hideWithoutData
+  // panel with nothing to draw is not offered, so a lap without the channel
+  // looks exactly as it did before the channel existed.
+  const offeredPanels = PANELS.filter((pn) => !(pn.hideWithoutData && noData[pn.id]));
+  const visiblePanels = offeredPanels.filter((pn) => isVisible(pn.id));
 
   // ── Hover inspection: while paused, moving the pointer across the trace stack
   // reads out both laps at that point instead of at the playback cursor. Ignored
@@ -574,7 +606,7 @@ export default function TelemetryStudio({
           <div style={{ display: "flex", alignItems: "center", gap: phone ? 4 : 6,
             ...(phone && { justifyContent: "space-between" }),
             flexWrap: phone ? "nowrap" : "wrap", flex: "1 1 auto", minWidth: 0 }}>
-          {PANELS.map((pn) => {
+          {offeredPanels.map((pn) => {
             const on = isVisible(pn.id);
             return (
               <button key={pn.id} onClick={() => onToggleTrace?.(pn.id)}

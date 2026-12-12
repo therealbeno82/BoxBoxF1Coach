@@ -32,14 +32,36 @@ pub const MAX_ERS_JOULES: f32 = 4_000_000.0;
 pub struct Latest {
     // ── Physics (Motion Ex + Motion) — the FFB inputs ──
     pub lateral_g: f32,
+    /// Mean |slip angle| (rad) of each axle's two tyres.
     pub front_slip_angle: f32,
     pub rear_slip_angle: f32,
+    /// Front axle lateral / longitudinal / vertical force (N), FL + FR.
     pub front_lat_force: f32,
     pub front_lon_force: f32,
     pub front_vert_force: f32,
     pub sideslip: f32,
-    pub front_slip_ratio: f32,
-    pub rear_slip_ratio: f32,
+    /// Per-wheel slip ratio, RL RR FL FR. Per wheel, not per axle: averaging an
+    /// axle halved a one-wheel lockup before the engine ever saw it.
+    pub slip_ratios: [f32; 4],
+    /// Per front tyre |slip angle| (rad) and lateral force (N), FL FR — the
+    /// aligning-torque model works tyre by tyre.
+    pub front_slip_angles: [f32; 2],
+    pub front_lat_forces: [f32; 2],
+    /// Per front tyre longitudinal force (N), FL FR — the tyre learner reads each
+    /// one to tell braking from pure cornering.
+    pub front_lon_forces: [f32; 2],
+    /// Per front tyre vertical load (N), FL FR — the Auto collapse angle
+    /// normalises each tyre's lateral force by its own load.
+    pub front_vert_forces: [f32; 2],
+    /// Longitudinal g (Motion packet).
+    pub longitudinal_g: f32,
+    /// Front wheel speeds (m/s, Motion Ex), FL FR — a damaged tyre thumps once
+    /// per revolution.
+    pub front_wheel_speeds: [f32; 2],
+    /// Driving surface under each wheel (Car Telemetry `m_surfaceType`), RL RR FL
+    /// FR: 0 tarmac, 1 rumble strip, 2 concrete, 3 rock, 4 gravel, 5 mud, 6 sand,
+    /// 7 grass, 8 water, 9 cobblestone, 10 metal, 11 ridged.
+    pub surface_types: [u8; 4],
 
     // ── Car Telemetry ──
     pub speed_kmh: f32,
@@ -86,6 +108,8 @@ pub struct Latest {
     // ── Car Damage ──
     /// Per-wheel tyre wear (%), wheel order RL RR FL FR.
     pub tyre_wear: [f32; 4],
+    /// Per-wheel tyre damage (%), wheel order RL RR FL FR.
+    pub tyre_damage: [u8; 4],
 
     // ── Car Telemetry 2 (2026 boost + active aero) ──
     pub overtake_available: u8,
@@ -145,8 +169,14 @@ impl Default for Latest {
             front_lon_force: 0.0,
             front_vert_force: 0.0,
             sideslip: 0.0,
-            front_slip_ratio: 0.0,
-            rear_slip_ratio: 0.0,
+            slip_ratios: [0.0; 4],
+            front_slip_angles: [0.0; 2],
+            front_lat_forces: [0.0; 2],
+            front_lon_forces: [0.0; 2],
+            front_vert_forces: [0.0; 2],
+            longitudinal_g: 0.0,
+            front_wheel_speeds: [0.0; 2],
+            surface_types: [0; 4],
             speed_kmh: 0.0,
             steer: 0.0,
             throttle: 0.0,
@@ -174,6 +204,7 @@ impl Default for Latest {
             flashback_count: 0,
             penalty_count: 0,
             tyre_wear: [0.0; 4],
+            tyre_damage: [0; 4],
             overtake_available: 0,
             overtake_active: 0,
             overtake_activation_distance: 0,
@@ -243,9 +274,16 @@ pub struct CarSetup {
 /// The FFB-facing physics snapshot (read lock-free by the FFB thread).
 ///
 /// Deliberately NOT cfg'd out on mobile even though only the desktop FFB engine
-/// reads it: it's 13 `f32`s, so publishing one `Arc` of it per packet is free, and
+/// reads it: it is ~25 small fields, so publishing one `Arc` of it per packet is free, and
 /// gating it would give Android a different `Snapshot`/`publish` shape than the
-/// unit tests exercise. Identical code on both targets is worth ~50 bytes a packet.
+/// unit tests exercise. Identical code on both targets is worth ~100 bytes a packet.
+///
+/// The per-axle values (mean slip angle, summed forces) are kept as channels of
+/// their own rather than summed from the per-wheel ones in the engine, and that
+/// is deliberate: the reconstruction is a monotone cubic, which is not additive,
+/// so a sum of two reconstructed tyres differs slightly from the reconstructed
+/// sum between frames. Keeping the axle channels keeps the Classic model's input
+/// exactly what it always was.
 #[cfg_attr(mobile, allow(dead_code))]
 #[derive(Clone, Copy, Default)]
 pub struct FfbTelemetry {
@@ -256,12 +294,63 @@ pub struct FfbTelemetry {
     pub front_lon_force: f32,
     pub front_vert_force: f32,
     pub sideslip: f32,
-    pub front_slip_ratio: f32,
-    pub rear_slip_ratio: f32,
+    /// Per-wheel slip ratio, RL RR FL FR.
+    pub slip_ratios: [f32; 4],
+    /// Per front tyre |slip angle| (rad), FL FR.
+    pub front_slip_angles: [f32; 2],
+    /// Per front tyre lateral force (N), FL FR.
+    pub front_lat_forces: [f32; 2],
+    /// Per front tyre longitudinal force (N), FL FR.
+    pub front_lon_forces: [f32; 2],
+    /// Per front tyre vertical load (N), FL FR.
+    pub front_vert_forces: [f32; 2],
+    pub longitudinal_g: f32,
+    /// Front wheel speeds (m/s), FL FR.
+    pub front_wheel_speeds: [f32; 2],
     pub speed_kmh: f32,
     pub steer: f32,
     pub throttle: f32,
     pub brake: f32,
+    /// Values that are codes or counts, not measurements. They are carried from
+    /// the newest frame as they are and NEVER reconstructed: a cubic between
+    /// surface 1 (kerb) and 4 (gravel) would invent mud and sand in between, and
+    /// one between gear 3 and 4 would shift twice.
+    pub disc: FfbDiscrete,
+}
+
+/// The code-and-count half of an FFB frame — see `FfbTelemetry::disc`.
+#[cfg_attr(mobile, allow(dead_code))]
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub struct FfbDiscrete {
+    /// Surface under each wheel, RL RR FL FR (see `Latest::surface_types`).
+    pub surface: [u8; 4],
+    pub gear: i8,
+    /// What kind of tyre is fitted (`TYRE_*`), from the visual compound — the
+    /// tyre learner keeps a separate memory for each.
+    pub tyre: u8,
+    /// The game's ABS assist is on.
+    pub abs: bool,
+    /// Front tyre damage (%), FL FR.
+    pub tyre_damage: [u8; 2],
+}
+
+/// Tyre types the FFB tyre learner tells apart: a slick, an intermediate and a
+/// full wet each have their own grip curve, so one memory spanning a tyre change
+/// would be fitting two curves at once.
+pub const TYRE_UNKNOWN: u8 = 0;
+pub const TYRE_SLICK: u8 = 1;
+pub const TYRE_INTER: u8 = 2;
+pub const TYRE_WET: u8 = 3;
+
+/// The tyre type of a visual compound (Car Status m_visualTyreCompound):
+/// 7 inter, 8 wet (15 in the F2 set), every other positive code a slick.
+pub fn tyre_type(visual: i8) -> u8 {
+    match visual {
+        7 => TYRE_INTER,
+        8 | 15 => TYRE_WET,
+        v if v > 0 => TYRE_SLICK,
+        _ => TYRE_UNKNOWN,
+    }
 }
 
 #[cfg_attr(mobile, allow(dead_code))]
@@ -275,6 +364,33 @@ pub struct FfbFrame {
     pub session_time: Option<f32>,
     pub frame_identifier: u32,
     pub arrival_s: f64,
+}
+
+/// How many Motion Ex frames the FFB thread can catch up on at once.
+pub const FFB_FRAME_HISTORY: usize = 4;
+
+/// The newest Motion Ex frames, oldest first, published together. The FFB
+/// thread reads them once per output tick and takes every one it has not seen:
+/// with no wheel open it ticks slower than the game sends (and a Wi-Fi burst
+/// can land two frames inside one tick at any rate), so reading only the newest
+/// frame dropped some — and the tyre learner and the tyre log are meant to see
+/// every game frame.
+#[cfg_attr(mobile, allow(dead_code))]
+#[derive(Clone, Copy, Default)]
+pub struct FfbFrames {
+    frames: [FfbFrame; FFB_FRAME_HISTORY],
+}
+
+#[cfg_attr(mobile, allow(dead_code))]
+impl FfbFrames {
+    pub fn newest(&self) -> &FfbFrame {
+        &self.frames[FFB_FRAME_HISTORY - 1]
+    }
+
+    /// The frames published after `seen` (a frame's `seq`), oldest first.
+    pub fn since(&self, seen: u64) -> impl Iterator<Item = &FfbFrame> {
+        self.frames.iter().filter(move |f| f.seq > seen)
+    }
 }
 
 /// The JSON telemetry snapshot the webview consumes. Field-for-field identical
@@ -353,6 +469,12 @@ pub struct Snapshot {
     pub equalCarPerformance: u8,
     pub flashbacks: u32,
     pub penalties: u32,
+    /// How close the front tyres came to their peak grip since the last
+    /// snapshot: the highest of the FFB thread's per-frame `front_limit`
+    /// (1 = at the limit, see `ffb::effects::front_limit`), for the lap
+    /// recorder's coaching channel. `null` while the tyre learner doesn't yet
+    /// believe its fit, and always on Android, which has no FFB thread.
+    pub frontLimit: Option<f32>,
     // The car setup is NOT here: it was ~35% of every 30 Hz emit while changing
     // a handful of times a session. It goes out as its own `car_setup` event —
     // see SharedTelemetry::setup and the emitter in lib.rs.
@@ -438,6 +560,8 @@ impl Snapshot {
             equalCarPerformance: l.equal_car_performance,
             flashbacks: l.flashback_count,
             penalties: l.penalty_count,
+            // Not a `Latest` channel: `build_ui` takes it from AppStats.
+            frontLimit: None,
         }
     }
 
@@ -461,8 +585,20 @@ impl Snapshot {
             front_lon_force: fin(l.front_lon_force),
             front_vert_force: fin(l.front_vert_force),
             sideslip: fin(l.sideslip),
-            front_slip_ratio: fin(l.front_slip_ratio),
-            rear_slip_ratio: fin(l.rear_slip_ratio),
+            slip_ratios: l.slip_ratios.map(fin),
+            front_slip_angles: l.front_slip_angles.map(fin),
+            front_lat_forces: l.front_lat_forces.map(fin),
+            front_lon_forces: l.front_lon_forces.map(fin),
+            front_vert_forces: l.front_vert_forces.map(fin),
+            longitudinal_g: fin(l.longitudinal_g),
+            front_wheel_speeds: l.front_wheel_speeds.map(fin),
+            disc: FfbDiscrete {
+                surface: l.surface_types,
+                gear: l.gear,
+                tyre: tyre_type(l.tyre_visual),
+                abs: l.abs_assist != 0,
+                tyre_damage: [l.tyre_damage[2], l.tyre_damage[3]],
+            },
             speed_kmh: fin(l.speed_kmh),
             steer: fin(l.steer),
             throttle: fin(l.throttle),
@@ -470,6 +606,10 @@ impl Snapshot {
         }
     }
 }
+
+/// `AppStats::front_limit` with nothing noted (a NaN bit pattern, which
+/// `note_front_limit` never stores).
+const FRONT_LIMIT_NONE: u32 = u32::MAX;
 
 /// FFB safety / pause signals, plus the wake primitive the FFB engine blocks on.
 /// Written by the UDP thread, read by the FFB thread — cheap atomics, no lock on
@@ -497,6 +637,11 @@ pub struct AppStats {
     pub lap_distance: AtomicU32, // f32 bits
     pub peak_lat_force_n: AtomicU32, // f32 bits
     pub clip_level: AtomicU32,   // f32 bits
+    /// The highest front-limit ratio since the UI snapshot last took it (f32
+    /// bits), or `FRONT_LIMIT_NONE` when nothing was noted since. Written by the
+    /// FFB thread per game frame, taken by `build_ui` — a peak-hold, so a
+    /// moment at the limit between two ~30 Hz snapshots still reaches the lap.
+    pub front_limit: AtomicU32,
 
     /// Motion Ex frame counter; each published FfbFrame carries its value.
     pub motion_seq: AtomicU64,
@@ -528,6 +673,7 @@ impl Default for AppStats {
             lap_distance: AtomicU32::new(0),
             peak_lat_force_n: AtomicU32::new(0),
             clip_level: AtomicU32::new(0),
+            front_limit: AtomicU32::new(FRONT_LIMIT_NONE),
             motion_seq: AtomicU64::new(0),
             wake: (Mutex::new(()), Condvar::new()),
         }
@@ -556,6 +702,21 @@ impl AppStats {
     pub fn get_clip_level(&self) -> f32 {
         f32::from_bits(self.clip_level.load(Ordering::Relaxed))
     }
+    /// Note one frame's front-limit ratio; the snapshot keeps the highest.
+    pub fn note_front_limit(&self, v: f32) {
+        // Negative, -0.0 and NaN all become 0.0, so every stored value is a
+        // non-negative float — whose bits order like the values — and none can
+        // collide with the sentinel (a NaN pattern).
+        let v = if v > 0.0 && v.is_finite() { v } else { 0.0 };
+        let _ = self.front_limit.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+            (cur == FRONT_LIMIT_NONE || f32::from_bits(cur) < v).then_some(v.to_bits())
+        });
+    }
+    /// The highest ratio noted since the last call, or None if none was.
+    pub fn take_front_limit(&self) -> Option<f32> {
+        let b = self.front_limit.swap(FRONT_LIMIT_NONE, Ordering::Relaxed);
+        (b != FRONT_LIMIT_NONE).then(|| f32::from_bits(b))
+    }
     /// Is the UDP core currently receiving packets (any in the last `within_ms`)?
     pub fn receiving(&self, now_ms: i64, within_ms: i64) -> bool {
         let last = self.last_udp_ms.load(Ordering::Relaxed);
@@ -569,7 +730,7 @@ pub struct SharedTelemetry {
     /// The player's car setup, republished only when it changes (compared on
     /// every UI build). The emitter sends it as `car_setup`.
     pub setup: ArcSwap<Option<CarSetup>>,
-    pub ffb_frame: ArcSwap<FfbFrame>,
+    pub ffb_frame: ArcSwap<FfbFrames>,
     pub stats: AppStats,
     /// Whether any real packet has been seen (the UI keeps its own simulator
     /// until real telemetry starts flowing, mirroring the old bridge).
@@ -597,7 +758,7 @@ impl SharedTelemetry {
         Arc::new(SharedTelemetry {
             ui: ArcSwap::from_pointee(Snapshot::from_latest(&seed)),
             setup: ArcSwap::from_pointee(None),
-            ffb_frame: ArcSwap::from_pointee(FfbFrame::default()),
+            ffb_frame: ArcSwap::from_pointee(FfbFrames::default()),
             stats: AppStats::default(),
             got_packet: AtomicBool::new(false),
             udp_port: AtomicU16::new(port),
@@ -645,13 +806,18 @@ impl SharedTelemetry {
         arrival_s: f64,
     ) {
         let seq = self.stats.motion_seq.fetch_add(1, Ordering::Relaxed) + 1;
-        self.ffb_frame.store(Arc::new(FfbFrame {
+        // One writer (the UDP thread, which also runs the demo replay), so the
+        // load-then-store cannot lose a frame to another publisher.
+        let mut next = **self.ffb_frame.load();
+        next.frames.rotate_left(1);
+        next.frames[FFB_FRAME_HISTORY - 1] = FfbFrame {
             seq,
             telem: Snapshot::ffb(l),
             session_time,
             frame_identifier,
             arrival_s,
-        }));
+        };
+        self.ffb_frame.store(Arc::new(next));
     }
 
     /// Forget everything the demo replay left behind. Entering demo starts from a
@@ -675,6 +841,8 @@ impl SharedTelemetry {
         s.driver_status.store(0xFF, Ordering::Relaxed);
         s.pit_status.store(0, Ordering::Relaxed);
         s.set_lap_distance(0.0);
+        // The replay's learner may have noted a limit; it is not this session's.
+        let _ = s.take_front_limit();
         self.build_ui(&fresh, now_ms());
     }
 
@@ -721,7 +889,9 @@ impl SharedTelemetry {
     fn build_ui(&self, l: &Latest, now: i64) {
         self.last_ui_build_ms.store(now, Ordering::Relaxed);
         self.ui_dirty.store(false, Ordering::Relaxed);
-        self.ui.store(Arc::new(Snapshot::from_latest(l)));
+        let mut snap = Snapshot::from_latest(l);
+        snap.frontLimit = self.stats.take_front_limit();
+        self.ui.store(Arc::new(snap));
         if **self.setup.load() != l.setup {
             self.setup.store(Arc::new(l.setup.clone()));
         }
@@ -772,6 +942,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_ffb_frame_knows_which_kind_of_tyre_is_fitted() {
+        for (visual, want) in [(16, TYRE_SLICK), (17, TYRE_SLICK), (18, TYRE_SLICK), (7, TYRE_INTER), (8, TYRE_WET), (15, TYRE_WET), (21, TYRE_SLICK), (-1, TYRE_UNKNOWN), (0, TYRE_UNKNOWN)] {
+            assert_eq!(tyre_type(visual), want, "visual compound {visual}");
+        }
+        let l = Latest { tyre_visual: 7, ..Latest::default() };
+        assert_eq!(Snapshot::ffb(&l).disc.tyre, TYRE_INTER);
+    }
+
+    #[test]
+    fn the_snapshot_carries_the_front_limit_peak_once_and_null_without_one() {
+        let shared = SharedTelemetry::new(20777);
+        let l = Latest::default();
+        // Nothing noted (no FFB thread, or the learner isn't sure): null.
+        shared.publish(&l);
+        assert_eq!(shared.ui.load().frontLimit, None);
+        let json = serde_json::to_value(shared.ui.load().as_ref()).unwrap();
+        assert!(json.get("frontLimit").is_some_and(|v| v.is_null()), "the key the recorder reads");
+        // A peak-hold across the frames between two snapshots, taken once.
+        for v in [0.7, 1.18, 0.9, f32::NAN, -0.2] {
+            shared.stats.note_front_limit(v);
+        }
+        shared.ui_dirty.store(true, Ordering::Relaxed);
+        shared.flush_ui(&l);
+        assert_eq!(shared.ui.load().frontLimit, Some(1.18));
+        shared.ui_dirty.store(true, Ordering::Relaxed);
+        shared.flush_ui(&l);
+        assert_eq!(shared.ui.load().frontLimit, None);
+        // A sane zero is a value, not "unknown".
+        shared.stats.note_front_limit(f32::NAN);
+        assert_eq!(shared.stats.take_front_limit(), Some(0.0));
+    }
+
+    #[test]
     fn core_status_names_a_wrong_packet_format_only_while_nothing_else_arrives() {
         let shared = SharedTelemetry::new(20777);
         let now = now_ms();
@@ -814,5 +1017,27 @@ mod tests {
         assert!(!shared.got_packet.load(Ordering::Relaxed));
         assert_eq!(shared.stats.session_type.load(Ordering::Relaxed), 0);
         assert_eq!(shared.stats.track_length_m.load(Ordering::Relaxed), 0);
+    }
+
+    /// A reader that ticks slower than the game, or that a burst of frames
+    /// lands on, still gets every frame — in order, each once.
+    #[test]
+    fn a_slow_reader_catches_up_on_every_frame_it_missed() {
+        let shared = SharedTelemetry::new(20777);
+        let mut l = Latest::default();
+        let mut seen = shared.ffb_frame.load().newest().seq;
+        let mut got = Vec::new();
+        for burst in [1usize, 2, 3, 1, 4] {
+            for _ in 0..burst {
+                l.speed_kmh += 1.0;
+                shared.publish_ffb_frame(&l, None, 0, 0.0);
+            }
+            for f in shared.ffb_frame.load().since(seen) {
+                seen = f.seq;
+                got.push(f.telem.speed_kmh);
+            }
+        }
+        assert_eq!(got, (1..=11).map(|v| v as f32).collect::<Vec<_>>());
+        assert_eq!(shared.ffb_frame.load().newest().telem.speed_kmh, 11.0);
     }
 }

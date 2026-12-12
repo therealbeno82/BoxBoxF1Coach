@@ -16,16 +16,23 @@
 import { analyzeLap, rankFindings, reconcile } from "./lapAnalysis.js";
 import { clamp } from "../format.js";
 
-const C = { line: "#2ED573", gear: "#b45bff", brake: "#ff4d5e", ers: "#34c8ff", throttle: "#ffffff" };
+// GRIP's pink is the Front grip trace's colour in TelemetryStudio too, so the
+// card and the trace it points at read as one channel.
+const C = { line: "#2ED573", gear: "#b45bff", brake: "#ff4d5e", ers: "#34c8ff", throttle: "#ffffff", grip: "#ff6ad5" };
 const META = {
   LINE:     { abbr: "LN", color: C.line },
   GEAR:     { abbr: "GR", color: C.gear },
   BRAKING:  { abbr: "BR", color: C.brake },
   ERS:      { abbr: "ER", color: C.ers },
   THROTTLE: { abbr: "TH", color: C.throttle },
+  GRIP:     { abbr: "GP", color: C.grip },
 };
-// Display order on the screen.
+// Display order on the screen. GRIP only joins it for a lap that recorded the
+// front-limit channel (analysis.hasGrip) — every other lap, which is every lap
+// recorded before the channel, on Android or in demo mode, shows the same five
+// cards it always did rather than a sixth that could only ever say "no data".
 const ORDER = ["LINE", "GEAR", "BRAKING", "ERS", "THROTTLE"];
+const ORDER_WITH_GRIP = [...ORDER, "GRIP"];
 
 // opts.analysis: a precomputed analyzeLap() result for the same inputs (see
 // lapEvidence.js) — saves the second identical analysis.
@@ -37,7 +44,7 @@ export function buildCoachLog(userLap, refSamples, refLapTime, opts = {}) {
   // the modeled segment-loss estimate when a lap time is missing.
   const { totalLost, scale, estimated } = reconcile(a, userLap?.lapTime, refLapTime);
 
-  const channels = ORDER.map((name) => {
+  const channels = (a.hasGrip ? ORDER_WITH_GRIP : ORDER).map((name) => {
     const insights = a.findings[name];
     const secs = a.channelTime[name] * scale;
     const share = a.modeledTotalLost > 0 ? a.channelTime[name] / a.modeledTotalLost : 0;

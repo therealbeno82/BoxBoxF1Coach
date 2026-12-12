@@ -24,68 +24,137 @@ const RUN_STATE = {
 
 const DRIVER_STATUS = { 0: "garage", 1: "flying", 2: "inlap", 3: "outlap", 4: "ontrack" };
 
-// FFB parameter groups + sliders — same set, order and grouping as the original,
-// with the original's per-control hover hints. kind "pct" stores a 0..1 (or 0..2)
-// fraction but displays ×100 as a percentage.
+// The game's surface codes (Car Telemetry m_surfaceType), as the kerb and
+// off-track effects read them — shown so a driver can see what the game reports.
+const SURFACE = ["Tarmac", "Kerb", "Concrete", "Rock", "Gravel", "Mud", "Sand", "Grass", "Water", "Cobbles", "Metal", "Ridged"];
+const surfaceName = (c) => (c == null ? "--" : SURFACE[c] || `#${c}`);
+const surfaceText = (fl, fr) => (fl === fr ? surfaceName(fl) : `${surfaceName(fl)} / ${surfaceName(fr)}`);
+const isKerbOrOff = (c) => c != null && c !== 0 && c !== 8;
+
+// FFB parameter groups + sliders — the original's set, order and grouping, with
+// its per-control hover hints, plus the tyre-model and renderer additions. kind
+// "pct" stores a 0..1 (or 0..2) fraction but displays ×100 as a percentage. A row
+// with `when` shows only while `when(settings)` holds — the Classic-only cues hide
+// under the aligning model, which replaces them rather than adding to them.
+const isAligning = (s) => s.tyreModel === "aligning";
+const isClassic = (s) => !isAligning(s);
+
 const PARAM_GROUPS = [
   { title: "STRENGTH", rows: [
     { k: "overallStrength", label: "Overall Strength", kind: "pct", lo: 0, hi: 1,
       hint: "Master GAIN — multiplies all force evenly (scales). Different from Max Output, which only caps the top." },
     { k: "maxOutput", label: "Max Output (Safety)", kind: "pct", lo: 0, hi: 1,
-      hint: "Hard CEILING applied last — the wheel can NEVER exceed this (great for a kids profile). Only flattens peaks; doesn't scale everything down." },
+      hint: "Hard CEILING applied last — the wheel can NEVER exceed this (great for a kids profile). Only flattens peaks; doesn't scale everything down. Caps the base's damper too." },
     { k: "maxForceN", label: "Full-Scale Force", kind: "raw", lo: 4000, hi: 20000, step: 100, unit: "N",
-      hint: "In-game front-tyre force that fills the wheel to 100%. HIGHER = lighter (more headroom); LOWER = stronger (clips sooner). Scales the force, doesn't cap it." },
+      hint: "In-game front-tyre force that fills the wheel to 100% (with Aligning torque: the force times the trail it has left). HIGHER = lighter (more headroom); LOWER = stronger (clips sooner). Scales the force, doesn't cap it." },
     { kind: "autoMaxForce" },
-    { k: "loadSensitivity", label: "Load Sensitivity", kind: "pct", lo: 0, hi: 1,
-      hint: "EXPERIMENTAL. Weights the wheel by front vertical load — lighter when unloaded, full under load. 0 = off. Only ever lightens." },
-    { k: "loadRefN", label: "Load Reference", kind: "raw", lo: 3000, hi: 15000, step: 100, unit: "N",
-      hint: "Front vertical load treated as fully weighted. Only matters when Load Sensitivity > 0." },
+    { k: "gripCompensation", label: "Grip Compensation", kind: "pct", lo: 0, hi: 1,
+      readout: (s, g) => (g && g.compGrip > 0 ? `Now: ${TYRE_NAME[g.tyre] || "--"} · grip ${g.compGrip.toFixed(2)} · ×${(g.gripGain || 1).toFixed(2)}` : null),
+      hint: "Gives back steering weight lost when grip drops (rain, inters, a damp line), using the grip the app measures from the game's own tyre data. 100% gives back the grip part of the loss: measured, about two thirds of how much lighter the wet is. The rest comes from slower corners and stays, so the wheel still goes a little lighter in low grip. It only ever adds weight, follows a change of conditions over ~15 s, and switches at once when you change tyres. 0 = off. Works with either tyre model." },
   ]},
   { title: "CUES", rows: [
-    { k: "gripLossStrength", label: "Grip Loss Feel", kind: "pct", lo: 0, hi: 2,
-      hint: "How strongly front slip lightens the wheel near the limit (>100% = exaggerated)." },
-    { k: "understeerStrength", label: "Understeer Cue", kind: "pct", lo: 0, hi: 2,
-      hint: "Wheel lightening as the front slides — concentrated at the limit for a defined breakaway edge (>100% = exaggerated)." },
+    { k: "tyreModel", label: "Tyre Model", kind: "choice",
+      options: [{ value: "classic", label: "Classic" }, { value: "aligning", label: "Aligning torque" }],
+      hint: "Classic = the original feel: force follows the front tyres' lateral force, lightened by a cue near the limit. Aligning torque = each front tyre's force times a trail that shrinks as it slips, so the wheel goes light progressively, BEFORE the front lets go. A/B them on the same corner, and run Auto-Set again after switching." },
+    { k: "trailCollapseMode", label: "Collapse Angle", kind: "choice", when: isAligning,
+      options: [{ value: "fixed", label: "Fixed" }, { value: "auto", label: "Auto" }, { value: "perTyre", label: "Per Tyre" }],
+      hint: "Fixed = the Trail Collapse Angle below, always. Auto = learned while you drive from the game's own front-tyre data (slip angle, cornering force, load), so it follows the conditions — measured in the game, about 7° in the dry and 11° in the wet, where the tyre has less grip but lets go later and more gradually. Per Tyre = Auto, but each front tyre gets the angle for the load it carries right now: the loaded outside tyre lets go later than the light inside one (measured in the dry: about 5° at light load up to 8.5° at heavy load), so the wheel stays weighted longer through a fast corner. Until it has seen enough corners driven near the limit, and whenever it isn't sure, Auto uses the angle below, and Per Tyre uses Auto's angle for any load it hasn't learned yet." },
+    { k: "trailCollapseDeg", label: "Trail Collapse Angle", kind: "raw", lo: 4, hi: 20, step: 0.5, digits: 1, unit: "deg", when: isAligning,
+      hint: "Aligning torque: the slip angle at which a tyre's own trail is gone — about its full-slide angle. LOWER = the wheel lightens earlier and faster; HIGHER = it stays heavy deeper into the corner. Measured in the game: about 7° dry, 11° wet. With Collapse Angle on Auto, this is the angle used until the learned one is trusted." },
+    { kind: "slideAngle", when: isAligning },
+    { k: "fullSlideWeight", label: "Weight at Full Slide", kind: "pct", lo: 0.2, hi: 0.9, when: isAligning,
+      hint: "Aligning torque: how much steering weight is left once the fronts are fully sliding. LOWER = the wheel lightens more as the fronts slip; HIGHER = less. Measured on real laps, this lightening starts from the first degree of slip, well before the tyre's grip peaks, and above about 60% there is no drop past the peak at all — the force just holds. Lower it and the drop arrives early, where most of the grip is still unused. For a clear edge AT the limit, keep this where the wheel feels right and turn on Limit Cue." },
+    { k: "gripLossStrength", label: "Grip Loss Feel", kind: "pct", lo: 0, hi: 2, when: isClassic,
+      hint: "How strongly front slip lightens the wheel near the limit (>100% = exaggerated). Grip Loss Feel and Understeer Cue are multiplied together into one lightening, so 0 on either turns it off and 200% on one is the same as 200% on the other. At the defaults it takes only about 7% off when the fronts slide — for a clearer edge, use Limit Cue." },
+    { k: "understeerStrength", label: "Understeer Cue", kind: "pct", lo: 0, hi: 2, when: isClassic,
+      hint: "Wheel lightening as the front slides, concentrated past a fixed 8° front slip (>100% = exaggerated). Multiplied with Grip Loss Feel: the two set one lightening between them. Limit Cue does the same job at the angle the tyres really peak at, learned while you drive." },
+    { k: "limitCueOn", label: "Limit Cue", kind: "bool",
+      readout: (s, g) => limitReadout(g),
+      hint: "Lightens the wheel AT the front tyres' grip limit, so you can feel where it is. The app learns each front tyre's grip curve from the game's own data while you drive, for the load it carries, so the limit moves with the conditions — measured in the game, the front tyres peak at about 5° of slip in the dry and 7.5–8° on inters. Past that angle the extra lock only scrubs speed. Works with either tyre model. Until the curve is learned, it uses Trail Collapse Angle as the guess." },
+    { k: "limitCueDepth", label: "Limit Cue Depth", kind: "pct", lo: 0, hi: 0.6, when: (s) => s.limitCueOn,
+      hint: "How much steering force goes once the fronts are past their peak grip. 25% is clear without feeling like a failure. The drop is smooth: it builds over the last few percent of grip and is complete a little past the peak, then holds while you stay there." },
+    { k: "limitCueOnset", label: "Limit Cue Onset", kind: "pct", lo: 0.6, hi: 1.2, when: (s) => s.limitCueOn,
+      hint: "Where the drop starts, as a share of the slip angle at peak grip. 90% = it begins just before the peak, as a warning, and is complete by 130%. LOWER = an earlier warning; HIGHER = only once you are already past the peak." },
     { k: "oversteerStrength", label: "Oversteer Cue", kind: "pct", lo: 0, hi: 1,
       hint: "Counter-kick when the rear breaks away." },
-    { k: "peakEmphasis", label: "Peak Load-Up", kind: "pct", lo: 0, hi: 1,
+    { k: "slideKick", label: "Slide-Onset Kick", kind: "pct", lo: 0, hi: 1,
+      hint: "EXPERIMENTAL. A countersteer nudge as the rear STARTS to slide, from how fast the car is turning sideways — earlier than the Oversteer Cue, which builds with how far sideways it already is. Silent once you're catching it. 0 = off." },
+    { k: "peakEmphasis", label: "Peak Load-Up", kind: "pct", lo: 0, hi: 1, when: isClassic,
       hint: "EXPERIMENTAL. Extra weight just before the grip limit so breakaway is a build-then-release. Can add clipping — watch the CLIP meter. 0 = off." },
-    { k: "brakingStrength", label: "Braking Weight", kind: "pct", lo: 0, hi: 1,
-      hint: "Adds damping under braking — the wheel gets heavier to TURN while you're on the brakes. Felt as you steer (trail-braking). If it oscillates, tick Invert Braking Weight." },
   ]},
-  { title: "RUMBLE EFFECTS (SINE)",
-    note: "Vibration cues — need a wheel base that supports the sine (periodic) FFB effect. Most direct-drive and belt bases do. Use “Test rumble” in the Wheel Device panel to check yours.",
+  { title: "RUMBLE EFFECTS",
+    note: "Vibration cues. Device sine needs a base with the sine (periodic) FFB effect — most direct-drive and belt bases have it. Software works on any base. “Test rumble” in the Wheel Device panel plays through whichever renderer is selected.",
     rows: [
-      { k: "lockupStrength", label: "Lockup Judder", kind: "pct", lo: 0, hi: 1,
-        hint: "Front-wheel lockup vibration under braking." },
-      { k: "lockupHz", label: "Lockup Pitch", kind: "raw", lo: 10, hi: 60, step: 1, unit: "Hz",
-        hint: "Vibration frequency of the lockup judder (severity adds up to +30% on top). Tune until a lockup feels like a sharp judder, clearly faster than Wheelspin Pitch." },
-      { k: "wheelspinStrength", label: "Wheelspin Rumble", kind: "pct", lo: 0, hi: 1,
-        hint: "Rear-wheel spin vibration on power." },
-      { k: "wheelspinHz", label: "Wheelspin Pitch", kind: "raw", lo: 5, hi: 40, step: 1, unit: "Hz",
-        hint: "Vibration frequency of the wheelspin rumble (severity adds up to +30% on top). Keep it well below Lockup Pitch so the two effects feel distinct — a slow axle tramp vs a fast brake judder." },
-      { k: "scrubStrength", label: "Front Scrub", kind: "pct", lo: 0, hi: 1,
-        hint: "Vibration when the front tyres slide past grip — marks the understeer limit on a separate channel from the wheel going light. Gated by speed and cornering load." },
-      { k: "scrubHz", label: "Scrub Pitch", kind: "raw", lo: 20, hi: 70, step: 1, unit: "Hz",
-        hint: "Vibration frequency of the front scrub (severity adds up to +30% on top). A mid buzz — sits between the slow wheelspin tramp and the fast lockup judder." },
+      { k: "rumbleRenderer", label: "Renderer", kind: "choice",
+        options: [{ value: "device", label: "Device sine" }, { value: "software", label: "Software" }],
+        hint: "Device sine = the base's own vibration effect (the original): one pitch at a time, fixed when a rumble starts. Software = vibration mixed into the main force: front and rear tyre lockup, wheelspin and front tyre scrub each keep their own pitch, and the pitch rises with severity. Software needs a high Update Rate (360 Hz is best) and a low reconstruction filter on the base." },
+      { k: "lockupStrength", label: "Front Tyre Lockup", kind: "pct", lo: 0, hi: 1, when: (s) => s.lockupOn !== false,
+        hint: "Front-wheel lockup vibration under braking. Reads whichever front wheel is locking harder, so a one-wheel lock is felt in full." },
+      { k: "lockupHz", label: "Front Lockup Pitch", kind: "raw", lo: 10, hi: 60, step: 1, unit: "Hz", when: (s) => s.lockupOn !== false,
+        hint: "Vibration frequency of Front Tyre Lockup (severity adds up to +30% on top). Tune until a lockup feels like a sharp judder, clearly faster than Wheelspin Pitch." },
+      { k: "rearLockupStrength", label: "Rear Tyre Lockup", kind: "pct", lo: 0, hi: 1, when: (s) => s.rearLockupOn !== false,
+        hint: "Judder when a REAR wheel locks — usually a downshift or a lift with too much engine braking, so it works with the brake untouched. 0 = off." },
+      { k: "rearLockupHz", label: "Rear Lockup Pitch", kind: "raw", lo: 5, hi: 60, step: 1, unit: "Hz", when: (s) => s.rearLockupOn !== false,
+        hint: "Vibration frequency of Rear Tyre Lockup (severity adds up to +30% on top). Set it apart from Front Lockup Pitch to tell a rear lock from a front one by feel. Before this setting existed it was always 0.8× the front pitch, which is where it starts. With the Device sine renderer one pitch plays at a time, so it is heard when the rear lock is the strongest cue." },
+      { k: "wheelspinStrength", label: "Wheelspin Rumble", kind: "pct", lo: 0, hi: 1, when: (s) => s.wheelspinOn !== false,
+        hint: "Rear-wheel spin vibration on power. Reads whichever rear wheel is spinning harder — usually the inside one on exit." },
+      { k: "wheelspinHz", label: "Wheelspin Pitch", kind: "raw", lo: 5, hi: 40, step: 1, unit: "Hz", when: (s) => s.wheelspinOn !== false,
+        hint: "Vibration frequency of the wheelspin rumble (severity adds up to +30% on top). Keep it well below the lockup pitches so the effects feel distinct — a slow axle tramp vs a fast brake judder." },
+      { k: "scrubStrength", label: "Front Tyre Scrub", kind: "pct", lo: 0, hi: 1, when: (s) => s.scrubOn !== false,
+        hint: "Vibration when the front tyres slide past grip — marks the understeer limit on a separate channel from the wheel going light. When it starts is set by Scrub Trigger." },
+      { k: "scrubTrigger", label: "Scrub Trigger", kind: "choice", when: (s) => s.scrubOn !== false,
+        options: [{ value: "fixed", label: "Fixed" }, { value: "limit", label: "Tyre limit" }],
+        hint: "Fixed = the original: once the two front tyres' average slip passes 5.2°, at cornering load. That is about the peak in the dry, but on inters the tyres peak at 8–10°, so it buzzes through ordinary wet corners. Tyre limit = once the front tyres pass the angle where their own learned grip curve peaks (the same point as Limit Cue), weighted towards the loaded tyre, dry or wet." },
+      { k: "scrubHz", label: "Scrub Pitch", kind: "raw", lo: 20, hi: 70, step: 1, unit: "Hz", when: (s) => s.scrubOn !== false,
+        hint: "Vibration frequency of Front Tyre Scrub (severity adds up to +30% on top). A mid buzz — sits between the slow wheelspin tramp and the fast lockup judder." },
   ]},
-  { title: "RECONSTRUCTION",
-    note: "How the game's ~60 Hz physics frames become a continuous force. Cubic removes the slope kink at every frame boundary (less grain); the delay trades latency for a fuller interpolation window. The latency shown is this app's own chain — the game and USB add more.",
+  { title: "ROAD & KERBS",
+    emptyNote: "Switch Kerbs or Off-track on in the EFFECTS panel to tune them here.",
     rows: [
-      { k: "interpolation", label: "Frame Interpolation", kind: "choice",
-        options: [{ value: "linear", label: "Linear" }, { value: "cubic", label: "Cubic" }],
-        hint: "Linear = the original two-frame blend. Cubic = a monotone spline through the last four frames: C1 at every boundary, no overshoot. A/B it while driving." },
-      { k: "interpDelayFrac", label: "Reconstruction Delay", kind: "raw", lo: 0.5, hi: 1.0, step: 0.05, unit: "frame",
-        hint: "How far behind the newest physics frame the wheel is rendered. 0.5 frame ≈ 8 ms at 60 Hz. Raising it always interpolates instead of projecting a half frame ahead, at the cost of feel delay." },
-      { kind: "latency" },
+      { k: "kerbStrength", label: "Kerb Rumble", kind: "pct", lo: 0, hi: 1, when: (s) => s.kerbOn,
+        hint: "Vibration while a wheel is on a kerb or rumble strip — strongest with a front wheel on it. The pitch follows your speed over the ridges, so a fast kerb buzzes and a slow one thumps." },
+      { k: "surfaceStrength", label: "Off-track Texture", kind: "pct", lo: 0, hi: 1, when: (s) => s.surfaceOn,
+        hint: "The feel of what is under the wheels off the track: gravel and sand coarse, grass soft and low, concrete faint. Tells you a wheel has dropped off before you see it." },
+    ]},
+  { title: "EVENTS",
+    emptyNote: "Switch Gear Shifts, ABS Pulse or Tyre Damage on in the EFFECTS panel to tune them here.",
+    rows: [
+      { k: "shiftStrength", label: "Gear Shift", kind: "pct", lo: 0, hi: 1, when: (s) => s.shiftOn,
+        hint: "A short pulse on every gear change, a little firmer on a downshift." },
+      { k: "absStrength", label: "ABS Pulse", kind: "pct", lo: 0, hi: 1, when: (s) => s.absOn,
+        hint: "A 15 Hz pulse while ABS is working: ABS assist on, on the brakes, and a front tyre past the slip ABS holds it at — the feel of a real ABS pedal, in your hands. Needs ABS on in the game's assists. The slip it starts at is a first guess: export a trace after a lap with ABS on to check it." },
+      { k: "tyreDamageStrength", label: "Tyre Damage", kind: "pct", lo: 0, hi: 1, when: (s) => s.tyreDamageOn,
+        hint: "A thump once per revolution of a damaged front tyre, so its rate follows that wheel's speed. Grows with the damage the game reports — from 5%, full at 50%. It pushes the wheel both ways equally, so it never pulls to one side." },
+    ]},
+  { title: "COACHING",
+    emptyNote: "Switch Brake Marker on in the EFFECTS panel to tune it here.",
+    rows: [
+      { k: "brakeTickStrength", label: "Brake Marker", kind: "pct", lo: 0, hi: 1, when: (s) => s.brakeTickOn,
+        hint: "A short tap in the wheel as you pass each brake point of your reference lap — the same points the radio calls, at the point itself rather than ahead of it. Silent with no reference loaded, or one the coach won't use (another circuit, dry vs wet, another compound), and in the pit lane." },
+    ]},
+  { title: "STEERING COLUMN",
+    emptyNote: "Switch Low-speed Weight, Speed Damping or Braking on Base on in the EFFECTS panel to tune them here.",
+    rows: [
+      { k: "brakingStrength", label: "Braking Weight", kind: "pct", lo: 0, hi: 1,
+        hint: "Adds damping under braking — the wheel gets heavier to TURN while you're on the brakes. Felt as you steer (trail-braking). If it oscillates, tick Invert Braking Weight." },
+      { k: "brakingInvert", label: "Invert Braking Weight", kind: "bool", when: (s) => !s.brakeDamperOn,
+        hint: "Flip Braking Weight direction if the wheel pulls AWAY from centre under braking instead of firming up." },
+      { kind: "text", when: (s) => s.brakeDamperOn,
+        text: "Braking on Base: Braking Weight now firms up the base's damper under braking instead of pushing on the wheel itself — no lag, and nothing to invert." },
+      { k: "lowSpeedStrength", label: "Low-speed Weight", kind: "pct", lo: 0, hi: 1, when: (s) => s.lowSpeedOn,
+        hint: "Steering weight when the car is barely moving, where the tyres scrub hardest — instead of a limp wheel. Rendered by the base's own friction effect, so it has no lag; fades out by 60 km/h." },
+      { k: "speedDampingStrength", label: "Speed Damping", kind: "pct", lo: 0, hi: 1, when: (s) => s.speedDampingOn,
+        hint: "Damping that firms up with speed (steadier on the straights) and eases off as the front tyres slide. Apart from this and Braking on Base the app adds no damper: for plain damping everywhere, use your wheel base's own Damper setting." },
     ]},
   { title: "OUTPUT", rows: [
-    { k: "damping", label: "Damper", kind: "pct", lo: 0, hi: 2,
-      hint: "DirectInput damper (friction) the wheel base applies as it turns. Set to 0 if the wheel feels grainy or notchy at centre / low speed — direct-drive bases vary in how coarsely they render condition effects. 100% = the slip-based value." },
-    { k: "slewLimit", label: "Slew Limit", kind: "raw", lo: 0, hi: 20, step: 0.5, unit: "/s",
-      hint: "Caps how fast wheel force can change (full-scale per second), so high-frequency grain is stripped without losing steady force — unlike Smoothing, which reduces both. 0 = off. Start around 5 and raise until the grain calms; lower it if real hits feel slow." },
+    { k: "softClip", label: "Soft Clip", kind: "pct", lo: 0, hi: 0.5,
+      hint: "Rounds off the top of the force range instead of flattening it at 100%, so peaks keep their shape on a strong wheel run near the limit. 0 = off (a hard limit). Try it if the CLIP meter lights often." },
     { k: "smoothing", label: "Smoothing", kind: "pct", lo: 0, hi: 0.5,
-      hint: "Latency-vs-smoothness trade: higher = smoother but laggier (up to ~40ms at max). Keep low for the crispest feel; raise to calm DD oscillation." },
+      hint: "Latency-vs-smoothness trade: higher = smoother but laggier (up to ~40ms at max). Keep low for the crispest feel; raise to calm DD oscillation. If your base has its own smoothing (Simucube: Reconstruction filter), keep that low (0–1) — its lag adds to this one." },
+    { k: "smootherShape", label: "Smoother", kind: "choice",
+      options: [{ value: "twoPole", label: "Two-pole" }, { value: "bessel", label: "Bessel" }],
+      hint: "The shape of the Smoothing filter — both delay the force by the same amount at the same Smoothing. Two-pole = the original; it never overshoots. Bessel = buries the game's 60 Hz grain a little better (measured on real laps: 2–5% smoother at the default Smoothing, or ~0.6 ms less delay for the same smoothness) for a 0.4% overshoot. A small difference — A/B it on the same corner." },
+    { kind: "latency" },
     { k: "minForce", label: "Min Force", kind: "pct", lo: 0, hi: 0.3,
       hint: "Lifts small forces past a wheel deadzone. Raise for belt/gear wheels; 0 for direct drive." },
     { k: "softStartSec", label: "Soft Start", kind: "raw", lo: 0, hi: 2, step: 0.05, unit: "s",
@@ -98,8 +167,6 @@ const PARAM_GROUPS = [
       hint: "How often the wheel is updated — independent of the game's ~60 Hz telemetry, which is what the smoothing runs against. 200–360 Hz suits direct-drive bases; lower it if a belt/gear wheel drops force at high rates." },
     { k: "invertForce", label: "Invert Force Direction", kind: "bool",
       hint: "Flip wheel pull direction if torque fights your steering." },
-    { k: "brakingInvert", label: "Invert Braking Weight", kind: "bool",
-      hint: "Flip Braking Weight direction if the wheel pulls AWAY from centre under braking instead of firming up." },
   ]},
 ];
 
@@ -156,12 +223,14 @@ function TorqueBar({ value }) {
 
 // Rolling output-history oscilloscope (client-side ring buffer).
 const SCOPE_N = 200;
+// "effects" is the road & kerb and event effects' level (an envelope, 0..1).
+const SCOPE_CHANNELS = ["torque", "friction", "rumble", "effects"];
 function Scope({ gauges, channel }) {
-  const buf = useRef({ torque: new Array(SCOPE_N).fill(0), friction: new Array(SCOPE_N).fill(0), rumble: new Array(SCOPE_N).fill(0) });
+  const buf = useRef({ torque: new Array(SCOPE_N).fill(0), friction: new Array(SCOPE_N).fill(0), rumble: new Array(SCOPE_N).fill(0), effects: new Array(SCOPE_N).fill(0) });
   useEffect(() => {
     if (!gauges) return;
     const b = buf.current;
-    for (const ch of ["torque", "friction", "rumble"]) {
+    for (const ch of SCOPE_CHANNELS) {
       b[ch].push(gauges[ch] || 0);
       if (b[ch].length > SCOPE_N) b[ch].shift();
     }
@@ -175,7 +244,7 @@ function Scope({ gauges, channel }) {
     const y = H - norm * H;
     return `${x.toFixed(2)},${y.toFixed(2)}`;
   }).join(" ");
-  const color = channel === "torque" ? C.blue : C.cyan;
+  const color = channel === "torque" ? C.blue : channel === "effects" ? C.green : C.cyan;
   return (
     <svg viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" style={{ width: "100%", height: 96, background: "#0a0d13", borderRadius: 6 }}>
       {bipolar && <line x1="0" y1={H / 2} x2={W} y2={H / 2} stroke="rgba(232,236,245,.14)" strokeWidth="0.4" />}
@@ -184,9 +253,12 @@ function Scope({ gauges, channel }) {
   );
 }
 
-// 270° arc gauge (opening at the bottom), matching the original.
-function ArcGauge({ label, value, color, size = 100 }) {
-  const v = clamp(value || 0, 0, 1);
+// 270° arc gauge (opening at the bottom), matching the original. `max` widens
+// the range past 100% (the readout stays a percentage), and `mark` ticks a value
+// on the dial.
+function ArcGauge({ label, value, color, size = 100, max = 1, mark = null, hint = null }) {
+  const pctVal = clamp(value || 0, 0, max);
+  const v = pctVal / max;
   const cx = size / 2, cy = size / 2, r = size * 0.38;
   const START = 135, SWEEP = 270;
   const polar = (deg) => { const a = (deg * Math.PI) / 180; return [cx + r * Math.cos(a), cy + r * Math.sin(a)]; };
@@ -199,9 +271,15 @@ function ArcGauge({ label, value, color, size = 100 }) {
   };
   return (
     <svg width={size} height={size} style={{ overflow: "visible" }}>
+      {hint ? <title>{hint}</title> : null}
       <path d={arc(1)} stroke={C.borderStrong} strokeWidth="6" fill="none" strokeLinecap="round" />
       {v > 0.005 && <path d={arc(v)} stroke={color} strokeWidth="6" fill="none" strokeLinecap="round" />}
-      <text x={cx} y={cy} textAnchor="middle" dominantBaseline="central" fontFamily={FONT.mono} fontSize="15" fontWeight="800" fill={C.textHi}>{Math.round(v * 100)}%</text>
+      {mark != null && (() => {
+        const a = ((START + SWEEP * clamp(mark / max, 0, 1)) * Math.PI) / 180;
+        const [r0, r1] = [r - 7, r + 7];
+        return <line x1={cx + r0 * Math.cos(a)} y1={cy + r0 * Math.sin(a)} x2={cx + r1 * Math.cos(a)} y2={cy + r1 * Math.sin(a)} stroke={C.textHi} strokeWidth="1.5" />;
+      })()}
+      <text x={cx} y={cy} textAnchor="middle" dominantBaseline="central" fontFamily={FONT.mono} fontSize="15" fontWeight="800" fill={C.textHi}>{Math.round(pctVal * 100)}%</text>
       <text x={cx} y={cy + r * 0.78} textAnchor="middle" fontFamily={FONT.ui} fontSize="9" fontWeight="700" letterSpacing="1" fill={color}>{label}</text>
     </svg>
   );
@@ -267,7 +345,8 @@ function ParamRow({ row, settings, setSetting }) {
   const min = pct ? row.lo * 100 : row.lo;
   const max = pct ? row.hi * 100 : row.hi;
   const step = pct ? 1 : row.step;
-  const disp = pct ? `${Math.round(val)}%` : `${row.step < 1 ? val.toFixed(2) : Math.round(val)}${row.unit ? " " + row.unit : ""}`;
+  const digits = row.digits ?? (row.step < 1 ? 2 : 0);
+  const disp = pct ? `${Math.round(val)}%` : `${digits > 0 ? val.toFixed(digits) : Math.round(val)}${row.unit ? " " + row.unit : ""}`;
   return (
     <div title={row.hint} style={{ display: "flex", flexDirection: "column", gap: 4, padding: "2px 0" }}>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline" }}>
@@ -281,26 +360,226 @@ function ParamRow({ row, settings, setSetting }) {
   );
 }
 
-// Live estimate of the latency this app adds between the game's physics frame
-// and the wheel command. Component terms are the reconstruction delay (a
-// fraction of a physics frame), the two-pole smoothing group delay (tau =
-// smoothing × 80 ms), and half an output tick. Measured values are preferred
-// where the gauges carry them.
+// ── The EFFECTS board: every optional effect on one switch each ──
+// One click adds or removes an effect without touching its tuning: the switch is
+// its own setting (`…On`), separate from the strength slider, which is shown in
+// the parameter groups below only while the effect is on.
+const EFFECT_TOGGLES = [
+  { title: "TYRE RUMBLE", items: [
+    { k: "lockupOn", label: "Front Tyre Lockup", hint: "Judder when a front wheel locks under braking." },
+    { k: "rearLockupOn", label: "Rear Tyre Lockup", hint: "Judder when a rear wheel locks on a downshift or lift." },
+    { k: "wheelspinOn", label: "Wheelspin", hint: "Rumble when a rear wheel spins on power." },
+    { k: "scrubOn", label: "Front Tyre Scrub", hint: "Buzz when the front tyres slide past their grip." },
+  ]},
+  { title: "ROAD & KERBS", items: [
+    { k: "kerbOn", label: "Kerbs", hint: "Rumble on kerbs and rumble strips, pitched by speed." },
+    { k: "surfaceOn", label: "Off-track", hint: "Texture of grass, gravel, sand and the rest off the track." },
+  ]},
+  { title: "EVENTS", items: [
+    { k: "shiftOn", label: "Gear Shifts", hint: "A pulse on every gear change." },
+    { k: "absOn", label: "ABS Pulse", hint: "A pulse while ABS is working (needs ABS on in the game's assists)." },
+    { k: "tyreDamageOn", label: "Tyre Damage", hint: "A thump every revolution of a damaged front tyre." },
+  ]},
+  { title: "COACHING", items: [
+    { k: "brakeTickOn", label: "Brake Marker", hint: "A tap in the wheel at each brake point of your reference lap — the points the radio calls." },
+  ]},
+  { title: "STEERING COLUMN", items: [
+    { k: "lowSpeedOn", label: "Low-speed Weight", hint: "Weight at a crawl instead of a limp wheel (the base's friction effect)." },
+    { k: "speedDampingOn", label: "Speed Damping", hint: "Damper that firms with speed and eases as the fronts slide." },
+    { k: "brakeDamperOn", label: "Braking on Base", hint: "Braking Weight rendered by the base's damper: no lag, nothing to invert." },
+  ]},
+];
+
+// The tyre-rumble switches default ON (an old setting without the key reads as on);
+// everything else defaults OFF.
+const isOn = (settings, k) => (EFFECT_TOGGLES[0].items.some((i) => i.k === k) ? settings[k] !== false : !!settings[k]);
+
+function EffectsPanel({ settings, setSetting }) {
+  const onCount = EFFECT_TOGGLES.reduce((n, grp) => n + grp.items.filter((i) => isOn(settings, i.k)).length, 0);
+  return (
+    <div style={panel}>
+      <PanelTitle right={`${onCount} ON`} rightColor={onCount ? C.blue : C.textFaint}>EFFECTS</PanelTitle>
+      {EFFECT_TOGGLES.map((grp) => (
+        <div key={grp.title} style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+          <span style={{ fontSize: 9.5, letterSpacing: 1.5, color: C.textDim, fontWeight: 700 }}>{grp.title}</span>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+            {grp.items.map((it) => {
+              const on = isOn(settings, it.k);
+              return (
+                <button key={it.k} type="button" aria-pressed={on} title={it.hint}
+                  onClick={() => setSetting(it.k, !on)}
+                  style={miniBtn({
+                    display: "inline-flex", alignItems: "center", gap: 6, padding: "6px 10px",
+                    color: on ? "#fff" : C.textFaint,
+                    border: `1px solid ${on ? C.blue : C.borderInput}`,
+                    background: on ? "rgba(54,113,198,.22)" : "transparent",
+                  })}>
+                  <span style={{ width: 7, height: 7, borderRadius: "50%", flex: "none", background: on ? C.blue : C.borderStrong }} />
+                  {it.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      ))}
+      <div style={{ fontSize: 10, color: C.textDim, lineHeight: 1.6 }}>
+        Click to add or remove an effect — its strength is kept for when you turn it back on, and is set in FFB PARAMETERS below.
+      </div>
+    </div>
+  );
+}
+
+// Export trace, with its outcome on screen. The export used to swallow every
+// result, so a driver pressing it mid-session could not tell whether anything
+// had happened, or where the file went.
+function TraceExport({ exportTrace }) {
+  const [state, setState] = useState(null); // null · { busy } · exportTrace's result
+  const run = async () => {
+    setState({ busy: true });
+    // The Save dialog is the one step that waits on the driver; if it's been a
+    // few seconds, say where it might be rather than look stuck.
+    const slow = setTimeout(() => setState((s) => (s?.busy ? { busy: true, slow: true } : s)), 4000);
+    const r = await exportTrace();
+    clearTimeout(slow);
+    setState(r.reason === "cancelled" ? null : r);
+  };
+  let msg = "Trace: the last ~45 s of driving with the wheel open + ~4.5 min of tyre data. Pausing doesn't use any of it up.";
+  let detail = null;
+  let color = C.textDim;
+  if (state?.busy) {
+    msg = state.slow ? "Waiting for the Save dialog. If you can't see it, it may be behind the game." : "Saving…";
+    color = C.textMuted;
+  } else if (state?.ok) {
+    msg = `Saved to ${state.path}`;
+    detail = `${state.tyre} tyre frames · ${state.samples} output samples · ${(state.bytes / 1e6).toFixed(1)} MB`;
+    color = C.green;
+  } else if (state?.reason === "empty") {
+    msg = "Nothing recorded yet: drive a few corners first.";
+    color = C.yellow;
+  } else if (state?.reason === "error") {
+    msg = `Couldn't save the trace: ${state.error}`;
+    color = C.red;
+  }
+  return (
+    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+      <span style={{ fontSize: 10, color, lineHeight: 1.5, minWidth: 0, overflowWrap: "anywhere" }}>
+        {msg}
+        {detail ? <><br /><span style={{ color: C.textDim }}>{detail}</span></> : null}
+      </span>
+      <button onClick={run} disabled={!!state?.busy}
+        style={miniBtn({ padding: "5px 9px", flex: "none", opacity: state?.busy ? 0.5 : 1 })}>Export trace</button>
+    </div>
+  );
+}
+
+// The front-limit colour bands, shared with the lap's front-grip colouring:
+// under 85% unused grip, to 100% at the limit, then past it.
+function limitColor(v) {
+  return v > 1.1 ? C.red : v > 1.0 ? C.yellow : v >= 0.85 ? C.green : C.cyan;
+}
+
+// The Limit Cue row's live line: where each front tyre peaks right now.
+function limitReadout(g) {
+  const [fl, fr] = Array.isArray(g?.limitDeg) ? g.limitDeg : [0, 0];
+  if (!(fl > 0) && !(fr > 0)) return null;
+  const sure = (g.slideConf || 0) >= 0.5;
+  return `Peak grip at FL ${fl.toFixed(1)}° · FR ${fr.toFixed(1)}°${sure ? "" : " (guess: still learning)"} · now ${Math.round((g.frontLimit || 0) * 100)}%`;
+}
+
+// The tyre types the learner keeps apart (telemetry::state::TYRE_*).
+const TYRE_NAME = ["--", "Slicks", "Inters", "Wets"];
+
+// The learner's load bands, lightest first (slide_angle::BAND_LOADS_N), in kN.
+const BAND_KN = ["1.5", "3", "4.5", "6"];
+
+// What the Auto collapse angle has learned from the front tyres, overall and by
+// load. Shown in Fixed mode too, so a driver can see what Auto or Per Tyre would
+// use before switching to it.
+function SlideAngleRow({ settings, gauges, onRelearn }) {
+  const learned = gauges.slideLearnedDeg || 0;
+  const sure = Math.round((gauges.slideConf || 0) * 100);
+  const mode = settings.trailCollapseMode;
+  const auto = mode === "auto" || mode === "perTyre";
+  const [fl, fr] = Array.isArray(gauges.collapseDeg) ? gauges.collapseDeg : [0, 0];
+  const bands = (gauges.slideBandDeg || []).map((d, i) => ((gauges.slideBandConf || [])[i] > 0.5 && d > 0 ? d : 0));
+  const deg = (d) => (d > 0 ? `${d.toFixed(1)}°` : "--");
+  const inUse = mode === "perTyre" ? `FL ${deg(fl)} · FR ${deg(fr)}` : deg(fl);
+  return (
+    <div title={"What Auto has worked out from the game's front-tyre data: the slip angle at which the tyres fully slide, how sure it is, and the peak grip (cornering force ÷ load) the same fit gives. "
+      + "Slicks, inters and full wets are learned separately, so a tyre change switches to that tyre's own memory at once. "
+      + "By load is the same thing learned separately at four tyre loads, light to heavy, which is what Per Tyre uses: -- is a load it isn't sure about yet, where it uses the single angle instead. "
+      + "It only learns from corners taken on tarmac at speed, off the brakes, and only trusts itself once you've used a good part of the tyre. "
+      + "Relearn forgets it: use it after changing car or circuit. Demo mode's tyre forces are made up from g-forces, so nothing it learns there means anything."}
+      style={{ display: "flex", alignItems: "center", gap: 8, background: C.inset, borderRadius: 8, padding: "8px 10px" }}>
+      <span style={{ flex: 1, fontSize: 11, color: C.textMuted, fontFamily: FONT.mono, lineHeight: 1.6 }}>
+        {learned > 0
+          ? `Learned ${learned.toFixed(1)}° · ${sure}% sure · grip ${(gauges.tyreGrip || 0).toFixed(2)}${gauges.tyre ? ` · ${TYRE_NAME[gauges.tyre]}` : ""}`
+          : "Learning: drive some corners near the limit"}
+        {bands.some((d) => d > 0) && (
+          <>
+            <br />
+            <span style={{ color: mode === "perTyre" ? C.textMuted : C.textDim }}>
+              By load: {bands.map((d, i) => `${BAND_KN[i]}kN ${deg(d)}`).join(" · ")}
+            </span>
+          </>
+        )}
+        <br />
+        <span style={{ color: auto ? C.blue : C.textDim }}>
+          In use: {inUse}{auto ? "" : " (Fixed)"}
+        </span>
+      </span>
+      <button onClick={onRelearn} style={miniBtn({ padding: "5px 9px" })}>Relearn</button>
+    </div>
+  );
+}
+
+// A line under a row when the open wheel or the current settings stop that row
+// doing what it says. A refused damper used to be silent: the slider moved and
+// nothing changed, on a Simucube, for as long as the engine existed.
+function rowNote(row, settings, status) {
+  const noDamper = status.deviceOpen && status.damper === false;
+  if ((row.k === "speedDampingStrength" || (row.kind === "text" && settings.brakeDamperOn)) && noDamper) {
+    return "This base refused the damper effect, so this does nothing on it.";
+  }
+  if (row.k === "lowSpeedStrength" && status.deviceOpen && status.friction === false) {
+    return status.damper === false
+      ? "This base has neither a friction nor a damper effect, so there is nothing to render the weight with."
+      : "This base has no friction effect, so the weight goes through its damper instead — felt only while the wheel moves.";
+  }
+  if (row.k === "rumbleRenderer") {
+    if (settings.rumbleRenderer !== "software" && status.deviceOpen && status.sine === false) {
+      return "This base has no sine effect — switch to Software to feel the rumble cues.";
+    }
+    const hz = settings.ffbUpdateHz || 200;
+    if (settings.rumbleRenderer === "software" && hz < 200) {
+      return `At ${hz} Hz the software rumble's pitch is capped at ${Math.round(0.4 * hz)} Hz — raise Update Rate (360 Hz is best) for a crisp vibration.`;
+    }
+  }
+  return null;
+}
+
+// Live estimate of the delay between the game's physics and the wheel command.
+// Terms: the game's frame interval (half a physics frame — what ANY wheel driven
+// from 60 Hz frames is behind on average; holding each frame costs the same, so
+// it is labelled as the game's, not as a cost of the reconstruction, which reads
+// its curve at that same half frame — `RENDER_DELAY_FRAC` in predictor.rs), the
+// smoothing group delay (tau = smoothing × 80 ms), and half an output tick. The
+// measured frame rate is preferred where the gauges carry it.
 function LatencyRow({ settings, gauges }) {
   const frameHz = (gauges?.motionHz || 0) > 10 ? gauges.motionHz : 60;
-  const recon = clamp(settings.interpDelayFrac ?? 0.5, 0, 1) * (1000 / frameHz);
+  const frames = 0.5 * (1000 / frameHz);
   const smoothing = (settings.smoothing || 0) * 80;
   const tick = 1000 / (2 * (settings.ffbUpdateHz || 200));
-  const total = recon + smoothing + tick;
+  const total = frames + smoothing + tick;
   const part = (v) => v.toFixed(1);
   return (
-    <div title="Estimated latency this app adds before the wheel is updated. Excludes the game's own FFB pipeline and the base's USB/firmware delay."
+    <div title="Estimated delay between the game's physics and the wheel. Frames: the game sends a new force only ~60 times a second, so any wheel driven from it is half a frame behind on average — holding each frame until the next costs exactly the same. The smooth curve the app draws through the frames adds nothing to it; it only removes the 60 steps a second. Smoothing and tick are the parts you control (Smoothing and Update Rate). Excludes the game's own FFB pipeline and the base's USB/firmware delay."
       style={{ display: "flex", flexDirection: "column", gap: 3, background: C.inset, borderRadius: 8, padding: "8px 10px" }}>
       <span style={{ fontFamily: FONT.mono, fontSize: 11, fontWeight: 800, color: C.textMuted }}>
         EST. CHAIN LATENCY ≈ {part(total)} ms
       </span>
       <span style={{ fontFamily: FONT.mono, fontSize: 10, color: C.textFaint }}>
-        recon {part(recon)} + smoothing {part(smoothing)} + tick {part(tick)} ms · physics {Math.round(frameHz)} Hz
+        {Math.round(frameHz)} Hz frames {part(frames)} + smoothing {part(smoothing)} + tick {part(tick)} ms
       </span>
     </div>
   );
@@ -309,7 +588,7 @@ function LatencyRow({ settings, gauges }) {
 export default function FfbScreen({ ffb }) {
   const {
     settings, setSetting, resetSettings, status, devices, refreshDevices,
-    openDevice, closeDevice, resetPeak, exportTrace, enabled, setEnabled,
+    openDevice, closeDevice, resetPeak, relearnSlideAngle, exportTrace, enabled, setEnabled,
     profiles, activeProfile, dirty, saveProfileAs, saveActive, loadProfile, deleteProfile,
   } = ffb;
   // Subscribed here (not in useFfbEngine) so the ~30 Hz gauge stream only
@@ -362,7 +641,7 @@ export default function FfbScreen({ ffb }) {
           style={{ ...miniBtn({ flex: 1, padding: "8px 10px", border: `1px solid ${C.blue}`, background: "#16243f", color: "#fff" }) }}>
           Test force (hold)
         </button>
-        <button title="Vibrates the wheel at the Lockup Pitch frequency — confirms the sine/rumble channel works on your base."
+        <button title="Vibrates the wheel at the Front Lockup Pitch frequency through the selected Rumble Renderer — confirms the rumble channel works on your base."
           onMouseDown={() => setSetting("testRumble", 0.5)} onMouseUp={() => setSetting("testRumble", 0)} onMouseLeave={() => setSetting("testRumble", 0)}
           style={{ ...miniBtn({ flex: 1, padding: "8px 10px" }) }}>
           Test rumble (hold)
@@ -463,7 +742,7 @@ export default function FfbScreen({ ffb }) {
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
                 <span style={eyebrow}>OUTPUT HISTORY</span>
                 <div style={{ display: "flex", gap: 4 }}>
-                  {["torque", "friction", "rumble"].map((ch) => (
+                  {SCOPE_CHANNELS.map((ch) => (
                     <button key={ch} onClick={() => setScopeCh(ch)} style={miniBtn({
                       padding: "4px 9px", color: scopeCh === ch ? C.blue : C.textFaint,
                       border: `1px solid ${scopeCh === ch ? C.blue : "transparent"}`,
@@ -479,10 +758,16 @@ export default function FfbScreen({ ffb }) {
             <div style={panel}>
               <PanelTitle>LIVE SIGNALS</PanelTitle>
               <div style={{ display: "flex", justifyContent: "space-around", flexWrap: "wrap", gap: 8 }}>
-                <ArcGauge label="UNDERSTEER" value={g.understeer} color={C.red} />
+                {/* Classic's understeer index — the Aligning model doesn't use it. */}
+                {!isAligning(settings) && <ArcGauge label="UNDERSTEER" value={g.understeer} color={C.red} />}
                 <ArcGauge label="OVERSTEER" value={g.oversteer} color={C.yellow} />
                 <ArcGauge label="FRONT SLIP" value={g.frontSlip} color={C.cyan} />
                 <ArcGauge label="REAR SLIP" value={g.rearSlip} color={C.green} />
+                {/* How much steering weight the front tyres' trail still gives:
+                    100% gripping, falling to Weight at Full Slide as they let go. */}
+                {isAligning(settings) && <ArcGauge label="TRAIL" value={g.trail} color={C.blue} />}
+                <ArcGauge label="FRONT LIMIT" value={g.frontLimit} max={1.5} mark={1} color={limitColor(g.frontLimit || 0)}
+                  hint={"How close the front tyres are to their peak grip: 100% = at it. Each tyre's slip angle against the angle its learned grip curve peaks at, weighted towards the loaded tyre. What Limit Cue and the tyre-limit scrub act on."} />
               </div>
             </div>
 
@@ -492,6 +777,7 @@ export default function FfbScreen({ ffb }) {
               <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: "12px 10px" }}>
                 <StatCell label="Speed" value={`${Math.round(g.speed || 0)} km/h`} color={C.green} />
                 <StatCell label="Lat G" value={`${Math.abs(g.lateralG || 0).toFixed(1)} G`} color={C.green} />
+                <StatCell label="Long G" value={`${(g.longitudinalG || 0).toFixed(1)} G`} color={C.green} />
                 <StatCell label="Front" value={`${Math.round(g.frontForce || 0)} N`} color={C.green} />
                 <StatCell label="Vert Load" value={`${Math.round(g.vertLoad || 0)} N`} color={C.green} />
                 <StatCell label="Sideslip" value={`${(g.sideslipDeg || 0).toFixed(1)}°`} color={C.yellow} />
@@ -509,6 +795,11 @@ export default function FfbScreen({ ffb }) {
                 <StatCell label="Control" value={g.aiControl ? "AI" : "YOU"} color={g.aiControl ? C.yellow : C.green} />
                 <StatCell label="Driver" value={`${DRIVER_STATUS[g.driverStatus] || "--"}${g.pitStatus ? " (pit)" : ""}`} color={C.textMuted} />
                 <StatCell label="Slip F/R" value={`${(g.frontSlipRatio || 0) >= 0 ? "+" : ""}${(g.frontSlipRatio || 0).toFixed(2)} / ${(g.rearSlipRatio || 0) >= 0 ? "+" : ""}${(g.rearSlipRatio || 0).toFixed(2)}`} color={C.yellow} />
+                <StatCell label="Surface F" value={surfaceText(g.surfaceFl, g.surfaceFr)}
+                  color={isKerbOrOff(g.surfaceFl) || isKerbOrOff(g.surfaceFr) ? C.yellow : C.textMuted} />
+                <StatCell label="ABS" value={g.abs == null ? "--" : g.abs ? "ON" : "OFF"} color={g.abs ? C.green : C.textMuted} />
+                <StatCell label="Tyre Dmg F" value={g.tyreDamage ? `${g.tyreDamage[0]}% / ${g.tyreDamage[1]}%` : "--"}
+                  color={g.tyreDamage && Math.max(...g.tyreDamage) >= 5 ? C.yellow : C.textMuted} />
               </div>
               <div style={{ height: 1, background: C.line, margin: "4px 0" }} />
               <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
@@ -517,15 +808,13 @@ export default function FfbScreen({ ffb }) {
                 <InputBar label="STR" value={g.steer} color={C.cyan} bipolar />
               </div>
               <div style={{ height: 1, background: C.line, margin: "4px 0" }} />
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                <span style={{ fontSize: 10, color: C.textDim }}>Output trace · recorded while a wheel is open</span>
-                <button onClick={exportTrace} style={miniBtn({ padding: "5px 9px" })}>Export trace</button>
-              </div>
+              <TraceExport exportTrace={exportTrace} />
             </div>
           </div>
 
           {/* RIGHT: FFB parameters */}
           <div style={{ display: "flex", flexDirection: "column", gap: 14, flex: "1 1 400px", minWidth: 340 }}>
+            <EffectsPanel settings={settings} setSetting={setSetting} />
             <div style={panel}>
               <PanelTitle right={activeProfile || null} rightColor={C.blue}>FFB PARAMETERS</PanelTitle>
               {PARAM_GROUPS.map((grp) => (
@@ -535,7 +824,16 @@ export default function FfbScreen({ ffb }) {
                     <div style={{ height: 1, background: C.line, marginTop: 6 }} />
                   </div>
                   {grp.note ? <div style={{ fontSize: 10.5, color: C.textDim, lineHeight: 1.6 }}>{grp.note}</div> : null}
-                  {grp.rows.map((row, i) => {
+                  {grp.rows.filter((row) => !row.when || row.when(settings)).map((row, i) => {
+                    if (row.kind === "text") {
+                      const note = rowNote(row, settings, status);
+                      return (
+                        <div key={`text-${i}`} style={{ fontSize: 11, color: C.textBody, lineHeight: 1.6, background: C.inset, borderRadius: 8, padding: "7px 10px" }}>
+                          {row.text}
+                          {note ? <div style={{ fontSize: 10.5, color: C.yellow, marginTop: 3 }}>{note}</div> : null}
+                        </div>
+                      );
+                    }
                     if (row.kind === "autoMaxForce") {
                       const peak = g.peakForce || 0;
                       return (
@@ -551,8 +849,24 @@ export default function FfbScreen({ ffb }) {
                       );
                     }
                     if (row.kind === "latency") return <LatencyRow key="latency" settings={settings} gauges={g} />;
-                    return <ParamRow key={row.k || i} row={row} settings={settings} setSetting={setSetting} />;
+                    if (row.kind === "slideAngle") return <SlideAngleRow key="slide" settings={settings} gauges={g} onRelearn={relearnSlideAngle} />;
+                    const note = rowNote(row, settings, status);
+                    const readout = row.readout ? row.readout(settings, g) : null;
+                    const param = <ParamRow key={row.k || i} row={row} settings={settings} setSetting={setSetting} />;
+                    if (!note && !readout) return param;
+                    return (
+                      <div key={row.k || i} style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+                        {param}
+                        {readout ? <div style={{ fontSize: 10.5, color: C.textDim, fontFamily: FONT.mono, lineHeight: 1.5 }}>{readout}</div> : null}
+                        {note ? <div style={{ fontSize: 10.5, color: C.yellow, lineHeight: 1.5 }}>{note}</div> : null}
+                      </div>
+                    );
                   })}
+                  {/* Shown while every switch in the EFFECTS group of the same name is
+                      off, under the rows, so a group with rows that are always there
+                      (Steering Column's Braking Weight) still says what else it holds. */}
+                  {grp.emptyNote && !EFFECT_TOGGLES.find((t) => t.title === grp.title)?.items.some((i) => isOn(settings, i.k))
+                    ? <div style={{ fontSize: 10.5, color: C.textFaint, lineHeight: 1.6 }}>{grp.emptyNote}</div> : null}
                 </div>
               ))}
               <button onClick={resetSettings} style={miniBtn({ marginTop: 6 })}>Reset all to defaults</button>

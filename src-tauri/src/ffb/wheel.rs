@@ -104,6 +104,100 @@ fn finite_or_zero(v: f32) -> f32 {
     }
 }
 
+// ── Effect builders ──
+// Every effect is built here, for both its creation and its per-tick updates, so
+// the two can never disagree about a field again (they did: see the direction).
+
+/// A force along the first (steering) axis. It MUST be set explicitly: a zeroed
+/// `SDL_HapticDirection` has type 0, which is `SDL_HAPTIC_POLAR`, and SDL hands
+/// that to DirectInput as `DIEFF_POLAR` with one axis (`SDL_dinputhaptic.c:571`).
+/// DirectInput only accepts polar directions on two-axis effects, so a
+/// single-axis base — a Simucube, most direct-drive wheels — refuses the effect
+/// outright. That is how the damper silently never existed on the dev machine's
+/// Simucube 2 Sport, whose caps report DAMPER all along.
+fn steering_direction() -> sys::SDL_HapticDirection {
+    let mut d: sys::SDL_HapticDirection = unsafe { std::mem::zeroed() };
+    d.type_ = sys::SDL_HAPTIC_CARTESIAN as u8;
+    d.dir[0] = 1;
+    d
+}
+
+/// The main torque. `level` is the signed force, full scale ±32767.
+fn constant_effect(level: i16) -> sys::SDL_HapticEffect {
+    let mut c: sys::SDL_HapticConstant = unsafe { std::mem::zeroed() };
+    c.type_ = sys::SDL_HAPTIC_CONSTANT as u16;
+    c.direction = steering_direction();
+    c.length = sys::SDL_HAPTIC_INFINITY;
+    c.level = level;
+    let mut e: sys::SDL_HapticEffect = unsafe { std::mem::zeroed() };
+    e.constant = c;
+    e
+}
+
+/// The damper. `coeff` is how hard it resists per unit of wheel speed (0..32767);
+/// `sat` caps the force it may produce at all, on SDL's 0..0xFFFF scale. The cap
+/// is what makes Max Output bind on a force the BASE computes: the coefficient
+/// alone says nothing about how hard a fast hand movement gets pushed back.
+fn damper_effect(coeff: i16, sat: u16) -> sys::SDL_HapticEffect {
+    condition_effect(sys::SDL_HAPTIC_DAMPER, coeff, sat)
+}
+
+/// The friction effect: Coulomb friction, a resistance to turning that does
+/// not depend on how fast the wheel turns — the steering column's low-speed
+/// weight. Same coefficient/saturation meaning as the damper.
+fn friction_effect(coeff: i16, sat: u16) -> sys::SDL_HapticEffect {
+    condition_effect(sys::SDL_HAPTIC_FRICTION, coeff, sat)
+}
+
+/// A condition effect (damper, friction …) — the base computes the force from
+/// its own encoder, the coefficient and the saturation.
+fn condition_effect(kind: u32, coeff: i16, sat: u16) -> sys::SDL_HapticEffect {
+    let mut c: sys::SDL_HapticCondition = unsafe { std::mem::zeroed() };
+    c.type_ = kind as u16;
+    c.direction = steering_direction();
+    c.length = sys::SDL_HAPTIC_INFINITY;
+    for a in 0..3 {
+        c.right_coeff[a] = coeff;
+        c.left_coeff[a] = coeff;
+        c.right_sat[a] = sat;
+        c.left_sat[a] = sat;
+    }
+    let mut e: sys::SDL_HapticEffect = unsafe { std::mem::zeroed() };
+    e.condition = c;
+    e
+}
+
+/// The rumble sine. `period_ms` is the wave period, `magnitude` its peak force.
+fn sine_effect(magnitude: i16, period_ms: u16) -> sys::SDL_HapticEffect {
+    let mut p: sys::SDL_HapticPeriodic = unsafe { std::mem::zeroed() };
+    p.type_ = sys::SDL_HAPTIC_SINE as u16;
+    p.direction = steering_direction();
+    p.period = period_ms;
+    p.magnitude = magnitude;
+    p.length = sys::SDL_HAPTIC_INFINITY;
+    let mut e: sys::SDL_HapticEffect = unsafe { std::mem::zeroed() };
+    e.periodic = p;
+    e
+}
+
+/// A 0..1 force cap on SDL's 0..0xFFFF saturation scale. This used to be fixed at
+/// 32767 — half of that scale — so the damper topped out at 50% of the base's
+/// force whatever Max Output said.
+fn sat_level(cap: f32) -> u16 {
+    (clampf(finite_or_zero(cap), 0.0, 1.0) * u16::MAX as f32).round() as u16
+}
+
+/// Start an effect so that it never ends on its own. `SDL_HAPTIC_INFINITY` as a
+/// LENGTH does not reach DirectInput as "infinite": SDL multiplies it by 1000 in
+/// 32-bit unsigned maths (`SDL_dinputhaptic.c:679`), which wraps to 4,294,966,296
+/// µs, so with one iteration every effect was really a single ~71.6-minute run —
+/// a dropout waiting at the end of a long race. As an ITERATION count, SDL maps
+/// it to DirectInput's `INFINITE` (`SDL_dinputhaptic.c:1052`), so the effect
+/// repeats for as long as it is not stopped.
+unsafe fn run_forever(h: *mut sys::SDL_Haptic, id: i32) -> i32 {
+    sys::SDL_HapticRunEffect(h, id, sys::SDL_HAPTIC_INFINITY)
+}
+
 fn sdl_error() -> String {
     unsafe {
         let p = sys::SDL_GetError();
@@ -127,9 +221,13 @@ pub struct WheelOutput {
     active_idx: i32,
     eff_constant: i32,
     eff_damper: i32,
+    eff_friction: i32,
     eff_sine: i32,
     last_constant_lvl: i32,
     last_damper_lvl: i32,
+    last_damper_sat: i32,
+    last_friction_lvl: i32,
+    last_friction_sat: i32,
     last_sine_lvl: i32,
     last_sine_period: i32,
     devices: Vec<DeviceInfo>,
@@ -157,9 +255,13 @@ impl WheelOutput {
             active_idx: -1,
             eff_constant: -1,
             eff_damper: -1,
+            eff_friction: -1,
             eff_sine: -1,
             last_constant_lvl: LVL_UNSET,
             last_damper_lvl: LVL_UNSET,
+            last_damper_sat: LVL_UNSET,
+            last_friction_lvl: LVL_UNSET,
+            last_friction_sat: LVL_UNSET,
             last_sine_lvl: LVL_UNSET,
             last_sine_period: LVL_UNSET,
             devices: Vec::new(),
@@ -237,6 +339,24 @@ impl WheelOutput {
         !self.haptic.is_null() && self.healthy
     }
 
+    /// Did the open device accept the damper (friction) effect? The FFB tab says
+    /// so when it didn't — a refused effect used to be invisible, which is how the
+    /// Damper slider did nothing on a Simucube without anyone being told.
+    pub fn has_damper(&self) -> bool {
+        !self.haptic.is_null() && self.eff_damper >= 0
+    }
+
+    /// Did the open device accept the friction effect (low-speed weight)? Without
+    /// it the weight is folded into the damper instead.
+    pub fn has_friction(&self) -> bool {
+        !self.haptic.is_null() && self.eff_friction >= 0
+    }
+
+    /// Did the open device accept the sine (rumble) effect?
+    pub fn has_sine(&self) -> bool {
+        !self.haptic.is_null() && self.eff_sine >= 0
+    }
+
     pub fn open_device(&mut self, index: i32) -> Result<String, String> {
         self.close_device();
         // Drop the old choice before we know the new one takes — otherwise a
@@ -248,6 +368,7 @@ impl WheelOutput {
             return Err(self.error.clone());
         }
         let haptic_index = self.devices[index as usize].index;
+        let dev_name = self.devices[index as usize].name.clone();
         let caps;
         unsafe {
             let h = sys::SDL_HapticOpen(haptic_index);
@@ -271,19 +392,14 @@ impl WheelOutput {
             sys::SDL_HapticSetGain(h, 100);
 
             // ── Constant force (main torque) — mandatory ──
-            let mut cf: sys::SDL_HapticEffect = std::mem::zeroed();
-            cf.constant.type_ = sys::SDL_HAPTIC_CONSTANT as u16;
-            cf.constant.direction.type_ = sys::SDL_HAPTIC_CARTESIAN as u8;
-            cf.constant.direction.dir[0] = 1;
-            cf.constant.length = sys::SDL_HAPTIC_INFINITY;
-            cf.constant.level = 0;
+            let mut cf = constant_effect(0);
             self.eff_constant = sys::SDL_HapticNewEffect(h, &mut cf);
             if self.eff_constant < 0 {
                 self.error = format!("Failed to upload constant-force effect: {}", sdl_error());
                 sys::SDL_HapticClose(h);
                 return Err(self.error.clone());
             }
-            if sys::SDL_HapticRunEffect(h, self.eff_constant, 1) < 0 {
+            if run_forever(h, self.eff_constant) < 0 {
                 self.error = format!("Failed to start constant-force effect: {}", sdl_error());
                 sys::SDL_HapticDestroyEffect(h, self.eff_constant);
                 self.eff_constant = -1;
@@ -291,30 +407,21 @@ impl WheelOutput {
                 return Err(self.error.clone());
             }
 
-            // ── Damper (friction) — optional ──
+            // ── Damper (friction) and sine (rumble) — optional ──
+            // Optional, but a refusal is logged at WARN (kept in release builds)
+            // and reported through `has_damper`/`has_sine`: the damper being
+            // refused used to be silent, so nobody knew it was missing.
             if caps & sys::SDL_HAPTIC_DAMPER != 0 {
-                let mut dp: sys::SDL_HapticEffect = std::mem::zeroed();
-                dp.condition.type_ = sys::SDL_HAPTIC_DAMPER as u16;
-                dp.condition.length = sys::SDL_HAPTIC_INFINITY;
-                self.eff_damper = sys::SDL_HapticNewEffect(h, &mut dp);
-                if self.eff_damper >= 0 {
-                    sys::SDL_HapticRunEffect(h, self.eff_damper, 1);
-                }
+                let mut dp = damper_effect(0, 0);
+                self.eff_damper = Self::start_optional(h, &mut dp, "damper", &dev_name);
             }
-
-            // ── Sine (lockup / wheelspin rumble) — optional ──
+            if caps & sys::SDL_HAPTIC_FRICTION != 0 {
+                let mut fr = friction_effect(0, 0);
+                self.eff_friction = Self::start_optional(h, &mut fr, "friction", &dev_name);
+            }
             if caps & sys::SDL_HAPTIC_SINE != 0 {
-                let mut si: sys::SDL_HapticEffect = std::mem::zeroed();
-                si.periodic.type_ = sys::SDL_HAPTIC_SINE as u16;
-                si.periodic.direction.type_ = sys::SDL_HAPTIC_CARTESIAN as u8;
-                si.periodic.direction.dir[0] = 1;
-                si.periodic.period = 50; // 20 Hz
-                si.periodic.magnitude = 0;
-                si.periodic.length = sys::SDL_HAPTIC_INFINITY;
-                self.eff_sine = sys::SDL_HapticNewEffect(h, &mut si);
-                if self.eff_sine >= 0 {
-                    sys::SDL_HapticRunEffect(h, self.eff_sine, 1);
-                }
+                let mut si = sine_effect(0, 50); // 20 Hz until the first rumble
+                self.eff_sine = Self::start_optional(h, &mut si, "sine", &dev_name);
             }
 
             self.haptic = h;
@@ -322,6 +429,9 @@ impl WheelOutput {
             self.error.clear();
             self.last_constant_lvl = LVL_UNSET;
             self.last_damper_lvl = LVL_UNSET;
+            self.last_damper_sat = LVL_UNSET;
+            self.last_friction_lvl = LVL_UNSET;
+            self.last_friction_sat = LVL_UNSET;
             self.last_sine_lvl = LVL_UNSET;
             self.last_sine_period = LVL_UNSET;
             self.healthy = true;
@@ -340,15 +450,39 @@ impl WheelOutput {
         self.desired = self.device_name();
         let name = self.device_name().unwrap_or_default();
         log::info!(
-            "[ffb] opened \"{name}\": caps=0x{caps:08x} constant={} damper={} sine={} \
+            "[ffb] opened \"{name}\": caps=0x{caps:08x} constant={} damper={} friction={} sine={} \
              statusAfterStart={} (trusted={})",
             self.eff_constant,
             self.eff_damper,
+            self.eff_friction,
             self.eff_sine,
             self.effect_status(self.eff_constant),
             self.repair.trusted,
         );
         Ok(name)
+    }
+
+    /// Upload and start one optional effect. -1 when the device refuses the
+    /// upload, with SDL's reason logged at WARN. A refused START keeps the effect,
+    /// as it always has, so a later `rearm` can still bring it up, but that is
+    /// logged too.
+    unsafe fn start_optional(
+        h: *mut sys::SDL_Haptic,
+        e: &mut sys::SDL_HapticEffect,
+        what: &str,
+        dev: &str,
+    ) -> i32 {
+        let id = sys::SDL_HapticNewEffect(h, e);
+        if id < 0 {
+            log::warn!("[ffb] \"{dev}\" refused the {what} effect: {}", sdl_error());
+            sys::SDL_ClearError();
+            return -1;
+        }
+        if run_forever(h, id) < 0 {
+            log::warn!("[ffb] \"{dev}\" would not start the {what} effect: {}", sdl_error());
+            sys::SDL_ClearError();
+        }
+        id
     }
 
     /// What the DEVICE says about one effect: 1 = playing, 0 = stopped, -1 =
@@ -415,8 +549,8 @@ impl WheelOutput {
         }
         let mut ok = true;
         unsafe {
-            for id in [self.eff_constant, self.eff_damper, self.eff_sine] {
-                if id >= 0 && sys::SDL_HapticRunEffect(self.haptic, id, 1) < 0 {
+            for id in [self.eff_constant, self.eff_damper, self.eff_friction, self.eff_sine] {
+                if id >= 0 && run_forever(self.haptic, id) < 0 {
                     ok = false;
                 }
             }
@@ -431,6 +565,9 @@ impl WheelOutput {
         // believe, so drop them and let the next frame re-push real values.
         self.last_constant_lvl = LVL_UNSET;
         self.last_damper_lvl = LVL_UNSET;
+        self.last_damper_sat = LVL_UNSET;
+        self.last_friction_lvl = LVL_UNSET;
+        self.last_friction_sat = LVL_UNSET;
         self.last_sine_lvl = LVL_UNSET;
         self.last_sine_period = LVL_UNSET;
         ok
@@ -531,6 +668,7 @@ impl WheelOutput {
             };
             drop_eff(&mut self.eff_constant);
             drop_eff(&mut self.eff_damper);
+            drop_eff(&mut self.eff_friction);
             drop_eff(&mut self.eff_sine);
         }
     }
@@ -566,12 +704,7 @@ impl WheelOutput {
                 let lvl = (clampf(finite_or_zero(sig.torque), -1.0, 1.0) * SDL_FORCE_MAX as f32) as i32;
                 let lvl = lvl.clamp(-SDL_FORCE_MAX, SDL_FORCE_MAX);
                 if lvl != self.last_constant_lvl {
-                    let mut e: sys::SDL_HapticEffect = std::mem::zeroed();
-                    e.constant.type_ = sys::SDL_HAPTIC_CONSTANT as u16;
-                    e.constant.direction.type_ = sys::SDL_HAPTIC_CARTESIAN as u8;
-                    e.constant.direction.dir[0] = 1;
-                    e.constant.length = sys::SDL_HAPTIC_INFINITY;
-                    e.constant.level = lvl as i16;
+                    let mut e = constant_effect(lvl as i16);
                     self.last_send_rc = sys::SDL_HapticUpdateEffect(self.haptic, self.eff_constant, &mut e);
                     if self.last_send_rc < 0 && self.error.is_empty() {
                         self.error = format!("SDL_HapticUpdateEffect: {}", sdl_error());
@@ -590,25 +723,39 @@ impl WheelOutput {
                 }
             }
 
-            // Damper — friction. Skip the driver round-trip if unchanged.
+            // Damper — friction. Skip the driver round-trip if neither the
+            // coefficient nor the force cap moved.
             if self.eff_damper >= 0 {
-                let coeff = (clampf(finite_or_zero(sig.friction), 0.0, 1.0) * SDL_FORCE_MAX as f32) as i32;
-                if coeff != self.last_damper_lvl {
-                    let mut e: sys::SDL_HapticEffect = std::mem::zeroed();
-                    e.condition.type_ = sys::SDL_HAPTIC_DAMPER as u16;
-                    e.condition.length = sys::SDL_HAPTIC_INFINITY;
-                    for a in 0..3 {
-                        e.condition.right_coeff[a] = coeff as i16;
-                        e.condition.left_coeff[a] = coeff as i16;
-                        e.condition.right_sat[a] = SDL_FORCE_MAX as u16;
-                        e.condition.left_sat[a] = SDL_FORCE_MAX as u16;
-                    }
+                // A base without a friction effect gets the low-speed weight
+                // through the damper instead — not the same feel (it only
+                // resists while the wheel is moving), but weight all the same.
+                let folded = if self.eff_friction < 0 { finite_or_zero(sig.coulomb) } else { 0.0 };
+                let coeff = (clampf(finite_or_zero(sig.friction) + folded, 0.0, 1.0) * SDL_FORCE_MAX as f32) as i32;
+                let sat = sat_level(sig.damper_sat) as i32;
+                if coeff != self.last_damper_lvl || sat != self.last_damper_sat {
+                    let mut e = damper_effect(coeff as i16, sat as u16);
                     // Same rule as the constant channel, and the return code was
                     // being discarded entirely here.
                     if sys::SDL_HapticUpdateEffect(self.haptic, self.eff_damper, &mut e) >= 0 {
                         self.last_damper_lvl = coeff;
+                        self.last_damper_sat = sat;
                     } else if self.error.is_empty() {
                         self.error = format!("SDL_HapticUpdateEffect (damper): {}", sdl_error());
+                    }
+                }
+            }
+
+            // Friction — the steering column's low-speed weight. Same skip rule.
+            if self.eff_friction >= 0 {
+                let coeff = (clampf(finite_or_zero(sig.coulomb), 0.0, 1.0) * SDL_FORCE_MAX as f32) as i32;
+                let sat = sat_level(sig.damper_sat) as i32;
+                if coeff != self.last_friction_lvl || sat != self.last_friction_sat {
+                    let mut e = friction_effect(coeff as i16, sat as u16);
+                    if sys::SDL_HapticUpdateEffect(self.haptic, self.eff_friction, &mut e) >= 0 {
+                        self.last_friction_lvl = coeff;
+                        self.last_friction_sat = sat;
+                    } else if self.error.is_empty() {
+                        self.error = format!("SDL_HapticUpdateEffect (friction): {}", sdl_error());
                     }
                 }
             }
@@ -624,13 +771,7 @@ impl WheelOutput {
                     self.last_sine_period = period;
                 }
                 if mag != self.last_sine_lvl {
-                    let mut e: sys::SDL_HapticEffect = std::mem::zeroed();
-                    e.periodic.type_ = sys::SDL_HAPTIC_SINE as u16;
-                    e.periodic.direction.type_ = sys::SDL_HAPTIC_CARTESIAN as u8;
-                    e.periodic.direction.dir[0] = 1;
-                    e.periodic.period = self.last_sine_period as u16;
-                    e.periodic.magnitude = mag as i16;
-                    e.periodic.length = sys::SDL_HAPTIC_INFINITY;
+                    let mut e = sine_effect(mag as i16, self.last_sine_period as u16);
                     if sys::SDL_HapticUpdateEffect(self.haptic, self.eff_sine, &mut e) >= 0 {
                         self.last_sine_lvl = mag;
                     } else if self.error.is_empty() {
@@ -700,6 +841,59 @@ mod tests {
         for _ in 0..REFUSALS_BEFORE_REOPEN * 3 {
             assert!(!r.refused_rearm());
             r.alive();
+        }
+    }
+
+    /// A zeroed direction is `SDL_HAPTIC_POLAR`, which DirectInput refuses on a
+    /// single-axis base: that is how the damper never existed on a Simucube.
+    /// Every builder — used for creation AND for each update — must point along
+    /// the steering axis, and must ask for an effect that never ends.
+    #[test]
+    fn every_effect_points_along_the_steering_axis() {
+        let c = constant_effect(1234);
+        let d = damper_effect(500, u16::MAX);
+        let s = sine_effect(-300, 36);
+        unsafe {
+            assert_eq!(c.constant.type_, sys::SDL_HAPTIC_CONSTANT as u16);
+            assert_eq!(c.constant.direction.type_, sys::SDL_HAPTIC_CARTESIAN as u8);
+            assert_eq!(c.constant.direction.dir[0], 1);
+            assert_eq!(c.constant.length, sys::SDL_HAPTIC_INFINITY);
+            assert_eq!(c.constant.level, 1234);
+
+            assert_eq!(d.condition.type_, sys::SDL_HAPTIC_DAMPER as u16);
+            assert_eq!(d.condition.direction.type_, sys::SDL_HAPTIC_CARTESIAN as u8);
+            assert_eq!(d.condition.direction.dir[0], 1);
+            assert_eq!(d.condition.length, sys::SDL_HAPTIC_INFINITY);
+            assert_eq!((d.condition.right_coeff[0], d.condition.left_coeff[0]), (500, 500));
+
+            let f = friction_effect(700, u16::MAX);
+            assert_eq!(f.condition.type_, sys::SDL_HAPTIC_FRICTION as u16);
+            assert_eq!(f.condition.direction.type_, sys::SDL_HAPTIC_CARTESIAN as u8);
+            assert_eq!(f.condition.direction.dir[0], 1);
+            assert_eq!(f.condition.length, sys::SDL_HAPTIC_INFINITY);
+            assert_eq!((f.condition.right_coeff[0], f.condition.left_sat[0]), (700, u16::MAX));
+
+            assert_eq!(s.periodic.type_, sys::SDL_HAPTIC_SINE as u16);
+            assert_eq!(s.periodic.direction.type_, sys::SDL_HAPTIC_CARTESIAN as u8);
+            assert_eq!(s.periodic.direction.dir[0], 1);
+            assert_eq!((s.periodic.period, s.periodic.magnitude), (36, -300));
+        }
+    }
+
+    /// The damper's force cap used to be 32767 on SDL's 0..0xFFFF scale — 50% of
+    /// the base whatever Max Output said. It now spans the whole scale and
+    /// follows the cap it is given.
+    #[test]
+    fn the_damper_cap_spans_the_whole_saturation_scale() {
+        assert_eq!(sat_level(1.0), u16::MAX);
+        assert_eq!(sat_level(0.0), 0);
+        assert_eq!(sat_level(0.25), 16384);
+        assert_eq!(sat_level(3.0), u16::MAX);
+        assert_eq!(sat_level(-1.0), 0);
+        assert_eq!(sat_level(f32::NAN), 0);
+        let d = damper_effect(0, sat_level(1.0));
+        unsafe {
+            assert_eq!((d.condition.right_sat[0], d.condition.left_sat[0]), (u16::MAX, u16::MAX));
         }
     }
 
