@@ -70,9 +70,14 @@ const nextTrackLen = (s, prev) => {
   return est;
 };
 
+// Seeded to exactly what deriveIdentity() yields for EMPTY_TEL. The first three
+// are a literal `undefined` because EMPTY_TEL deliberately carries no identity
+// fields: reading them off it looked like inheritance while really just spelling
+// `undefined` the long way, and would have silently moved this seed the day one
+// of them was added to the idle snapshot.
 const EMPTY_IDENTITY = Object.freeze({
-  trackId: EMPTY_TEL.trackId, sessionType: EMPTY_TEL.sessionType,
-  tyreVisual: EMPTY_TEL.tyreVisual, sessionUid: EMPTY_TEL.sessionUid,
+  trackId: undefined, sessionType: undefined, tyreVisual: undefined,
+  sessionUid: EMPTY_TEL.sessionUid,
   trackLenM: 0,
 });
 
@@ -106,7 +111,32 @@ export function publishTelemetry(next) {
   if (next && next.setup === undefined) next.setup = carSetup;  // a fresh event payload; ours to tag
   snapshot = next || EMPTY_TEL;
   identity = deriveIdentity(snapshot, identity);
-  for (const l of listeners) l();
+  notify();
+}
+
+// One subscriber must not starve the others. Three of them do real per-tick work
+// off this edge — the lap recorder, the track-path accumulator and the real-time
+// call engine — so an uncaught throw in the first would skip every later listener
+// for that frame AND escape into the Tauri event handler that called us, which is
+// how a single bad bin silences the coach for a whole session. A React error
+// boundary cannot cover this: boundaries catch renders, not event callbacks.
+//
+// Reported once per listener rather than once per frame. A subscriber that throws
+// on one frame almost always throws on the next too, and at 30 Hz an
+// unconditional log buries the first and most useful trace within a second.
+const reportedFailures = new WeakSet();
+
+function notify() {
+  for (const l of listeners) {
+    try {
+      l();
+    } catch (err) {
+      if (!reportedFailures.has(l)) {
+        reportedFailures.add(l);
+        console.error("telemetry subscriber failed; further errors from it are suppressed:", err);
+      }
+    }
+  }
 }
 
 // From the core's "car_setup" event. Taken on the next snapshot; no notify of

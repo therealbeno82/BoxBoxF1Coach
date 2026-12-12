@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef, useCallback, useMemo, lazy, Suspense } from "react";
 import Shell from "./components/Shell.jsx";
+import ErrorBoundary, { CrashPanel } from "./components/ErrorBoundary.jsx";
 import { LIVERY_COLORS } from "./lib/ui/tokens.js";
 import { applySkin, isSkin, DEFAULT_SKIN } from "./lib/ui/skins.js";
 import { exportLapToFile, exportSessionToFile, parseSessionLaps, saveBlob, readPickedText } from "./lib/lapExport.js";
@@ -2667,7 +2668,24 @@ export default function BoxBoxApp({ onOpenCalibrator }) {
       onDriverChip={()=>setSwitchDriverOpen(true)}
     >
       {/* One Suspense for the tab screens, since only ever one of them is
-          mounted. The overlays below get their own (see there). */}
+          mounted. The overlays below get their own (see there).
+
+          The boundary sits INSIDE Shell so a screen that throws leaves the nav
+          and the driver chip alive — the driver can walk to another tab instead
+          of losing the window. `resetKey={tab}` is what stops it being
+          permanently broken: without it a screen that threw once would still be
+          showing the crash panel after navigating away and back. */}
+      <ErrorBoundary
+        resetKey={tab}
+        fallback={(error, retry) => (
+          <CrashPanel
+            title="This screen hit a problem"
+            detail="The rest of the app is still running — pick another tab to carry on, or try this one again."
+            error={error}
+            actions={[{ label: "Try again", primary: true, onClick: retry }]}
+          />
+        )}
+      >
       <Suspense fallback={<ScreenFallback />}>
       {/* ── DASHBOARD (full-bleed redesigned screen) ── */}
       {tab==="dashboard" && (
@@ -2826,6 +2844,7 @@ export default function BoxBoxApp({ onOpenCalibrator }) {
       {!isAndroid && tab==="ffb" && <FfbScreen ffb={ffb} />}
 
       </Suspense>
+      </ErrorBoundary>
 
       {/* Overlays get a boundary of their own, with no fallback: sharing the
           screens' one would blank the screen behind a modal for the frame its
