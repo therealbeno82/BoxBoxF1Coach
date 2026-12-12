@@ -57,3 +57,7 @@ supabase/.temp/
 src-tauri/gen/android/app/keystore.properties
 *.jks
 *.keystore
+
+# Reference laps read off other people's videos (scripts/build-video-ref.mjs):
+# derived from their footage, so never committed.
+video-refs/

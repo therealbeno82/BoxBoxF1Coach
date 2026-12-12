@@ -76,8 +76,15 @@ export function deriveZonesFromTrace(trace) {
   const raw = trace?.samples;
   if (!Array.isArray(raw) || raw.length < 8) return [];
 
+  // A trace with no throttle channel AT ALL — a reference read off a video
+  // (lib/videoRef.js), which shows the ERS mode but not the pedals — is classified
+  // as flat out everywhere: that yields its ERS zones and mode changes and no
+  // brake, coast or lift call it has no evidence for. Without an ERS mode either
+  // it carries nothing to call, so it stays silent like any empty trace.
+  const hasThrottle = raw.some(s => typeof s?.throttle === "number");
+  if (!hasThrottle && !raw.some(s => typeof s?.ersMode === "number")) return [];
   const pts = raw
-    .filter(s => s && typeof s.dist === "number" && typeof s.throttle === "number")
+    .filter(s => s && typeof s.dist === "number" && (!hasThrottle || typeof s.throttle === "number"))
     .sort((a, b) => a.dist - b.dist);
   const N = pts.length;
   const totalDist = N ? pts[N - 1].dist : 0;
@@ -88,7 +95,9 @@ export function deriveZonesFromTrace(trace) {
   // a run. This is for SEGMENTATION ONLY; the edges come back off the raw channels
   // below, because a centred average shifts them earlier by up to half a window.
   const win = Math.max(1, Math.round(N * 0.01));
-  const thr = smoothChannel(pts, "throttle", win);
+  // No channel → undefined, which classifySample reads as full throttle (an
+  // average of nothing would be 0, i.e. a brake zone the whole lap long).
+  const thr = hasThrottle ? smoothChannel(pts, "throttle", win) : pts.map(() => undefined);
   const brk = smoothChannel(pts, "brake", win);
   // If the trace has no brake channel at all we can't tell coasting from braking,
   // so we treat every off-throttle stretch as a brake call (old behaviour).
