@@ -15,7 +15,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { inTauri, isAndroid } from "../lib/env.js";
-import { saveJson } from "../lib/lapExport.js";
+import { save } from "@tauri-apps/plugin-dialog";
 import { useTauriEvents } from "./useTauriEvents.js";
 
 // Is there a native FFB engine on the other end of the IPC at all? `inTauri`
@@ -36,8 +36,7 @@ export const DEFAULT_FFB_SETTINGS = {
   oversteerStrength: 0.90,
   peakEmphasis: 0.0,
   smoothing: 0.15,
-  interpolation: "cubic",
-  interpDelayFrac: 0.5,
+  smootherShape: "twoPole",
   minSpeedKmh: 10,
   ffbUpdateHz: 200,
   maxForceN: 12000,
@@ -48,8 +47,6 @@ export const DEFAULT_FFB_SETTINGS = {
   wheelspinHz: 10,
   scrubStrength: 0.50,
   scrubHz: 45,
-  damping: 1.0,
-  slewLimit: 0.0,
   brakingStrength: 0.50,
   brakingInvert: false,
   maxOutput: 1.0,
@@ -57,8 +54,43 @@ export const DEFAULT_FFB_SETTINGS = {
   ttStartHoldSec: 6.0,
   runUpReleaseM: 500,
   minForce: 0.0,
-  loadSensitivity: 0.0,
-  loadRefN: 8000,
+  rearLockupStrength: 0.40,
+  rearLockupHz: 22.4,
+  tyreModel: "classic",
+  trailCollapseDeg: 10,
+  trailCollapseMode: "fixed",
+  fullSlideWeight: 0.50,
+  slideKick: 0.0,
+  rumbleRenderer: "device",
+  softClip: 0.0,
+  gripCompensation: 0.0,
+  limitCueOn: false,
+  limitCueDepth: 0.25,
+  limitCueOnset: 0.90,
+  scrubTrigger: "fixed",
+  // Effect toggles: the tyre-rumble cues were always on; everything added with
+  // the toggles starts off, so a saved profile feels the same until changed.
+  lockupOn: true,
+  rearLockupOn: true,
+  wheelspinOn: true,
+  scrubOn: true,
+  kerbOn: false,
+  kerbStrength: 0.50,
+  surfaceOn: false,
+  surfaceStrength: 0.50,
+  shiftOn: false,
+  shiftStrength: 0.40,
+  absOn: false,
+  absStrength: 0.50,
+  tyreDamageOn: false,
+  tyreDamageStrength: 0.50,
+  brakeTickOn: false,
+  brakeTickStrength: 0.50,
+  lowSpeedOn: false,
+  lowSpeedStrength: 0.40,
+  speedDampingOn: false,
+  speedDampingStrength: 0.50,
+  brakeDamperOn: false,
   testForce: 0.0,
   testRumble: 0.0,
 };
@@ -69,7 +101,33 @@ const ACTIVE_KEY = "f1coach.ffbActiveProfile";
 const ENABLED_KEY = "f1coach.ffbEnabled";
 const RATE_MIGRATED_KEY = "f1coach.ffbRateMigrated";
 
-const clean = (s) => ({ ...s, testForce: 0, testRumble: 0 });
+// Settings the engine no longer has. Saved settings and profiles from before
+// still carry them; dropping them here stops them lingering in storage and keeps
+// such a profile from reading as MODIFIED the moment it loads. (The engine
+// ignores unknown keys, so leaving them would be harmless, just untidy.)
+const REMOVED_KEYS = [
+  "loadSensitivity", "loadRefN",
+  "bumpsOn", "bumpsStrength", "engineOn", "engineStrength", "bottomingOn", "bottomingStrength",
+  "slewLimit",
+  "impactOn", "impactStrength", "crashProtectOn", "crashProtectFloor", "crashProtectSec",
+  "tugOn", "tugStrength",
+  "interpolation", "interpDelayFrac",
+  "damping",
+];
+
+const clean = (s) => {
+  const out = { ...s, testForce: 0, testRumble: 0 };
+  for (const k of REMOVED_KEYS) delete out[k];
+  return out;
+};
+
+// Rear Lockup Pitch used to be fixed at 0.8× the (front) Lockup Pitch. A saved
+// setting or profile from before it existed is given exactly that, so nobody's
+// rear judder moves until they move it — the default (22.4) is that of the
+// default front pitch, which would be wrong for anyone who had tuned the front.
+const upgrade = (s) => (s && s.rearLockupHz == null && Number.isFinite(s.lockupHz)
+  ? { ...s, rearLockupHz: Math.round(s.lockupHz * 0.8 * 10) / 10 }
+  : s);
 
 const hasSavedSettings = () => !!localStorage.getItem(SETTINGS_KEY);
 
@@ -86,7 +144,7 @@ function loadSettings() {
         localStorage.setItem(SETTINGS_KEY, JSON.stringify(clean(saved)));
       }
     }
-    return clean({ ...DEFAULT_FFB_SETTINGS, ...saved });
+    return clean({ ...DEFAULT_FFB_SETTINGS, ...upgrade(saved) });
   } catch {
     return { ...DEFAULT_FFB_SETTINGS };
   }
@@ -101,6 +159,15 @@ function loadProfiles() {
 
 const pushSettings = (s) => { if (ffbAvailable) invoke("set_ffb_settings", { settings: s }).catch(() => {}); };
 
+// The coach's brake points (lap fractions) for the Brake Marker effect. Sent
+// whether or not the effect is on — the engine only reads them while it is —
+// and an empty list whenever the spoken calls are muted, so the wheel never
+// ticks off a reference the coach itself won't use.
+export const pushBrakeMarks = (fracs) => {
+  // Finite numbers only: JSON turns NaN into null (the engine drops those too).
+  if (ffbAvailable) invoke("set_ffb_marks", { fracs: fracs.filter(Number.isFinite) }).catch(() => {});
+};
+
 export function useFfbEngine() {
   const [settings, setSettingsState] = useState(loadSettings);
   const settingsRef = useRef(settings);
@@ -108,7 +175,7 @@ export function useFfbEngine() {
   // The engine's authoritative default tuning — fetched from Rust on mount so
   // "Reset all" / fresh installs can never drift from ffb/settings.rs.
   const defaultsRef = useRef(DEFAULT_FFB_SETTINGS);
-  const [status, setStatus] = useState({ deviceOpen: false, healthy: false, deviceName: null, activeIndex: -1, enabled: true, error: "" });
+  const [status, setStatus] = useState({ deviceOpen: false, healthy: false, damper: false, friction: false, sine: false, deviceName: null, activeIndex: -1, enabled: true, error: "" });
   const [devices, setDevices] = useState([]);
   const [enabled, setEnabledState] = useState(() => localStorage.getItem(ENABLED_KEY) !== "0");
   const [profiles, setProfiles] = useState(loadProfiles);
@@ -184,13 +251,18 @@ export function useFfbEngine() {
   // StrictMode double-invokes them); settingsRef always holds the latest value.
   const setSetting = useCallback((key, value) => {
     const next = { ...settingsRef.current, [key]: value };
+    // Now, not at the next render: two calls before React re-renders (one
+    // handler setting two keys) would otherwise each start from the same old
+    // settings, and the first would be lost.
+    settingsRef.current = next;
     persist(next);
     pushSettings(next);
     setSettingsState(next);
   }, []);
 
   const applySettings = useCallback((s) => {
-    const next = { ...defaultsRef.current, ...s, testForce: 0, testRumble: 0 };
+    const next = clean({ ...defaultsRef.current, ...upgrade(s) });
+    settingsRef.current = next;
     setSettingsState(next);
     persist(next);
     pushSettings(next);
@@ -213,19 +285,34 @@ export function useFfbEngine() {
   }, []);
 
   const resetPeak = useCallback(() => { if (ffbAvailable) invoke("reset_ffb_peak").catch(() => {}); }, []);
+  // Forget the Auto collapse angle's learned tyre curve (a new car or circuit).
+  const relearnSlideAngle = useCallback(() => { if (ffbAvailable) invoke("relearn_ffb_slide_angle").catch(() => {}); }, []);
 
-  // Snapshot the engine's bounded output history (motion → torque) and save it
-  // for offline analysis with scripts/analyze-ffb-trace.mjs. Resolves false if
-  // there is nothing recorded or the save dialog was cancelled.
+  // Save the engine's bounded history — the output the wheel received plus the
+  // tyre log — for offline analysis with scripts/analyze-ffb-trace.mjs.
+  //
+  // The Rust side writes the file itself (`save_ffb_trace`): a full trace is
+  // ~5 MB, and fetching it into the page only to send it back to be written
+  // was a round trip that could fail with nothing on screen to say so. Every
+  // outcome is therefore RETURNED, never swallowed, so the button can report it:
+  // { ok: true, path, samples, tyre, bytes } or { ok: false, reason, error }.
   const exportTrace = useCallback(async () => {
-    if (!ffbAvailable) return false;
+    if (!ffbAvailable) return { ok: false, reason: "unavailable" };
     try {
-      const trace = await invoke("get_ffb_trace");
-      if (!trace || !Array.isArray(trace.samples) || trace.samples.length === 0) return false;
+      // The tyre log records with or without a wheel open, so a trace with no
+      // output samples can still be worth saving: it is the tyre curve.
+      const [samples, tyre] = await invoke("ffb_trace_counts");
+      if (!samples && !tyre) return { ok: false, reason: "empty" };
       const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-      return await saveJson(trace, `ffb-trace-${stamp}.json`);
-    } catch {
-      return false;
+      const path = await save({
+        defaultPath: `ffb-trace-${stamp}.json`,
+        filters: [{ name: "JSON", extensions: ["json"] }],
+      });
+      if (!path) return { ok: false, reason: "cancelled" };
+      const saved = await invoke("save_ffb_trace", { path });
+      return { ok: true, path, ...saved };
+    } catch (e) {
+      return { ok: false, reason: "error", error: String(e?.message || e) };
     }
   }, []);
 
@@ -264,15 +351,19 @@ export function useFfbEngine() {
   }, [activeProfile]);
 
   // "MODIFIED": current sliders differ from the active profile's saved values.
+  // The profile is filled in from the defaults exactly as loadProfile fills it,
+  // so one saved before a setting existed doesn't read as modified just for
+  // lacking that key.
   const dirty = useMemo(() => {
     if (!activeProfile || !profiles[activeProfile]) return false;
-    return JSON.stringify(clean(settings)) !== JSON.stringify(profiles[activeProfile]);
+    const asLoaded = clean({ ...defaultsRef.current, ...upgrade(profiles[activeProfile]) });
+    return JSON.stringify(clean(settings)) !== JSON.stringify(asLoaded);
   }, [settings, profiles, activeProfile]);
 
   return {
     settings, setSetting, applySettings, resetSettings,
     status, devices, refreshDevices,
-    openDevice, closeDevice, resetPeak, exportTrace,
+    openDevice, closeDevice, resetPeak, relearnSlideAngle, exportTrace,
     enabled, setEnabled,
     profiles, activeProfile, dirty, saveProfileAs, saveActive, loadProfile, deleteProfile,
     // "Open" is not the same as "producing force" — another app acquiring the

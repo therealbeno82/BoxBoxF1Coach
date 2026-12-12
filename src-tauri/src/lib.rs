@@ -184,22 +184,68 @@ fn reset_ffb_peak(handle: tauri::State<Arc<FfbHandle>>) {
     let _ = handle.cmd_tx.send(FfbCommand::ResetPeak);
 }
 
-/// Bounded history of the output the wheel actually received (reconstructed
-/// input force and steer → final torque), recorded while a wheel is open.
-/// Exported from the FFB tab and analysed offline with
-/// `scripts/analyze-ffb-trace.mjs`.
+/// The coach's brake points for the brake-marker tick, as fractions of the lap.
+/// The page sends an empty list when there is no reference, or one the coach
+/// won't use — the same gate that mutes the spoken calls. `Option` because JSON
+/// has no NaN: one non-finite mark arrives as `null`, and a plain `f32` made
+/// serde reject the WHOLE list — the page swallows the error, so the wheel kept
+/// ticking at the previous reference's brake points.
 #[cfg(desktop)]
 #[tauri::command]
-fn get_ffb_trace(handle: tauri::State<Arc<FfbHandle>>) -> ffb::TraceDump {
+fn set_ffb_marks(fracs: Vec<Option<f32>>, handle: tauri::State<Arc<FfbHandle>>) {
+    handle.marks.store(Arc::new(ffb::sanitize_marks(fracs.into_iter().flatten().collect())));
+}
+
+/// Forget the front tyres' learned full-slide angle (the Auto collapse angle),
+/// so it starts again from the Trail Collapse Angle setting.
+#[cfg(desktop)]
+#[tauri::command]
+fn relearn_ffb_slide_angle(handle: tauri::State<Arc<FfbHandle>>) {
+    let _ = handle.cmd_tx.send(FfbCommand::RelearnSlideAngle);
+}
+
+/// What the trace holds: output samples (recorded while a wheel is open) and
+/// tyre frames (recorded whenever the game is sending), so the FFB tab can say
+/// "nothing recorded yet" before it opens a Save dialog.
+#[cfg(desktop)]
+#[tauri::command]
+fn ffb_trace_counts(handle: tauri::State<Arc<FfbHandle>>) -> (usize, usize) {
+    handle.trace.lock().unwrap_or_else(|e| e.into_inner()).counts()
+}
+
+#[cfg(desktop)]
+#[derive(serde::Serialize)]
+struct TraceSaved {
+    samples: usize,
+    tyre: usize,
+    bytes: u64,
+}
+
+/// Write the FFB trace — the output the wheel received plus the tyre log —
+/// straight to `path` (from the Save dialog), for `scripts/analyze-ffb-trace.mjs`.
+///
+/// Written HERE rather than handed to the page. A full trace is ~5 MB of JSON
+/// since the tyre log joined it, and the old route (`get_ffb_trace`) carried it
+/// over the IPC bridge twice — out to the page, then back in to
+/// `write_text_file` — with every failure swallowed, so a driver pressing Export
+/// saw nothing at all happen. `async` keeps the serialising off the main thread.
+#[cfg(desktop)]
+#[tauri::command(async)]
+fn save_ffb_trace(handle: tauri::State<Arc<FfbHandle>>, path: String) -> Result<TraceSaved, String> {
+    use std::io::Write;
     // The configured rate is only a FALLBACK for a trace too short to measure —
     // `snapshot` derives the real rate from the samples' own timestamps, which is
     // what makes an A/B of two output rates label each export correctly.
     let fallback_hz = handle.settings.load().ffb_update_hz as f32;
-    handle
-        .trace
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .snapshot(fallback_hz)
+    // Copied under the lock, written outside it: the FFB thread only ever
+    // try_locks, but a slow disk shouldn't cost it samples either.
+    let dump = handle.trace.lock().unwrap_or_else(|e| e.into_inner()).snapshot(fallback_hz);
+    let file = std::fs::File::create(&path).map_err(|e| format!("Couldn't create the file: {e}"))?;
+    let mut w = std::io::BufWriter::new(file);
+    serde_json::to_writer(&mut w, &dump).map_err(|e| format!("Couldn't write the trace: {e}"))?;
+    w.flush().map_err(|e| format!("Couldn't write the trace: {e}"))?;
+    let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    Ok(TraceSaved { samples: dump.samples.len(), tyre: dump.tyre.len(), bytes })
 }
 
 // ── File export ───────────────────────────────────────────────────────────────
@@ -374,7 +420,10 @@ pub fn run() {
             get_ffb_defaults,
             set_ffb_enabled,
             reset_ffb_peak,
-            get_ffb_trace,
+            relearn_ffb_slide_angle,
+            set_ffb_marks,
+            ffb_trace_counts,
+            save_ffb_trace,
             write_text_file,
         ]);
 

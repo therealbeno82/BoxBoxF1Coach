@@ -348,10 +348,19 @@ impl Replay {
         l.rear_slip_angle = grip * 0.10 + l.throttle * grip * 0.03;
         l.sideslip = lat_g * 0.015; // rad — ~3.5° at the limit
         // Lockups only at the very top of the pedal; wheelspin only on a slow exit.
-        l.front_slip_ratio = -0.10 * ((l.brake - 0.9) / 0.1).clamp(0.0, 1.0);
-        l.rear_slip_ratio = 0.18
+        let front_slip_ratio = -0.10 * ((l.brake - 0.9) / 0.1).clamp(0.0, 1.0);
+        let rear_slip_ratio = 0.18
             * ((l.throttle - 0.9) / 0.1).clamp(0.0, 1.0)
             * ((120.0 - l.speed_kmh) / 60.0).clamp(0.0, 1.0);
+        // A recorded lap carries one value per axle, so both wheels of an axle get
+        // it — the replay has no one-wheel lockups or inside/outside split to show.
+        l.slip_ratios = [rear_slip_ratio, rear_slip_ratio, front_slip_ratio, front_slip_ratio];
+        l.front_slip_angles = [l.front_slip_angle; 2];
+        l.front_lat_forces = [l.front_lat_force * 0.5; 2];
+        l.front_vert_forces = [l.front_vert_force * 0.5; 2];
+        l.longitudinal_g = lon_g;
+        // Both fronts roll at the car's speed: no lockup or damage in a replay.
+        l.front_wheel_speeds = [v_ms; 2];
 
         // ── Publish (mirrors what handle_datagram does for real packets).
         let stats = &shared.stats;

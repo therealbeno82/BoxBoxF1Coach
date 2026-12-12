@@ -20,7 +20,7 @@ standing summary, not a changelog.
   bounds-checked and every packet parser is all-or-nothing, so a short or
   spoofed datagram is dropped without writing a field. A LAN host can still
   send fake telemetry — and through it drive the wheel — within the FFB
-  engine's own output caps (`max_output`, slew, soft-start, the safety release).
+  engine's own output caps (`max_output`, soft-start, the safety release).
 - **`write_text_file`** writes to any path it is given. Deliberately: the path
   comes from the native Save dialog the user just answered, and the command
   avoids opening a filesystem scope for the whole app.

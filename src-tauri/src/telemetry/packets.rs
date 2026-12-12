@@ -38,16 +38,19 @@ pub fn parse_motion(payload: &[u8], h: &Header, l: &mut Latest) -> Option<()> {
     let x = f32_at(payload, base)?;
     let y = f32_at(payload, base + 4)?;
     let z = f32_at(payload, base + 8)?;
-    // gForceLateral @36: int16/1000 in 2026, float in 2025.
-    let lat_g = if is26(h) {
-        i16_at(payload, base + 36)? as f32 / 1000.0
+    // gForceLateral @36 and gForceLongitudinal @38: int16/1000 in 2026;
+    // floats in 2025, at @36 and @40.
+    let (lat_g, lon_g) = if is26(h) {
+        let g = |o: usize| i16_at(payload, base + o).map(|v| v as f32 / 1000.0);
+        (g(36)?, g(38)?)
     } else {
-        f32_at(payload, base + 36)?
+        (f32_at(payload, base + 36)?, f32_at(payload, base + 40)?)
     };
     l.world_x = Some(x);
     l.world_y = Some(y);
     l.world_z = Some(z);
     l.lateral_g = lat_g;
+    l.longitudinal_g = lon_g;
     Some(())
 }
 
@@ -63,17 +66,24 @@ pub fn parse_motion_ex(payload: &[u8], l: &mut Latest) -> Option<()> {
     let lat_force = |w: usize| f(96 + w * 4);
     let lon_force = |w: usize| f(112 + w * 4);
     let vert_force = |w: usize| f(172 + w * 4);
+    let wheel_speed = |w: usize| f(48 + w * 4);
 
     // All-or-nothing, as in parse_car_telemetry: these channels go straight into
     // the FFB frame, so a half-written `l` from a short packet must not survive
     // the None the caller is about to act on.
-    let front_slip_angle = (slip_angle(2)?.abs() + slip_angle(3)?.abs()) * 0.5;
+    let front_slip_angles = [slip_angle(2)?.abs(), slip_angle(3)?.abs()];
+    let front_slip_angle = (front_slip_angles[0] + front_slip_angles[1]) * 0.5;
     let rear_slip_angle = (slip_angle(0)?.abs() + slip_angle(1)?.abs()) * 0.5;
-    let front_lat_force = lat_force(2)? + lat_force(3)?;
-    let front_lon_force = lon_force(2)? + lon_force(3)?;
-    let front_vert_force = vert_force(2)? + vert_force(3)?;
-    let front_slip_ratio = (slip_ratio(2)? + slip_ratio(3)?) * 0.5;
-    let rear_slip_ratio = (slip_ratio(0)? + slip_ratio(1)?) * 0.5;
+    let front_lat_forces = [lat_force(2)?, lat_force(3)?];
+    let front_lat_force = front_lat_forces[0] + front_lat_forces[1];
+    let front_lon_forces = [lon_force(2)?, lon_force(3)?];
+    let front_lon_force = front_lon_forces[0] + front_lon_forces[1];
+    let front_vert_forces = [vert_force(2)?, vert_force(3)?];
+    let front_vert_force = front_vert_forces[0] + front_vert_forces[1];
+    // Per wheel: an axle average halved a one-wheel lockup (the usual kind —
+    // the unloaded inside front) before the engine ever saw it.
+    let slip_ratios = [slip_ratio(0)?, slip_ratio(1)?, slip_ratio(2)?, slip_ratio(3)?];
+    let front_wheel_speeds = [wheel_speed(2)?, wheel_speed(3)?];
 
     // Vehicle sideslip from local velocity: atan2(lateral, |forward|); gated at
     // low speed where the ratio is numerically meaningless.
@@ -85,8 +95,12 @@ pub fn parse_motion_ex(payload: &[u8], l: &mut Latest) -> Option<()> {
     l.front_lat_force = front_lat_force;
     l.front_lon_force = front_lon_force;
     l.front_vert_force = front_vert_force;
-    l.front_slip_ratio = front_slip_ratio;
-    l.rear_slip_ratio = rear_slip_ratio;
+    l.slip_ratios = slip_ratios;
+    l.front_slip_angles = front_slip_angles;
+    l.front_lat_forces = front_lat_forces;
+    l.front_lon_forces = front_lon_forces;
+    l.front_vert_forces = front_vert_forces;
+    l.front_wheel_speeds = front_wheel_speeds;
     l.sideslip = if vz.abs() > 1.0 { vx.atan2(vz.abs()) } else { 0.0 };
     Some(())
 }
@@ -119,6 +133,13 @@ pub fn parse_car_telemetry(payload: &[u8], h: &Header, l: &mut Latest) -> Option
         surface[i] = u8_at(payload, base + 30 + i)?;
         inner[i] = u8_at(payload, base + 34 + i)?;
     }
+    // m_surfaceType[4] closes the struct: @55 in 2026, where m_engineTemperature
+    // shrank to a u8, and @56 in 2025. The kerb and off-track effects key on it.
+    let surf_off = if is26(h) { 55 } else { 56 };
+    let mut driving_surface = [0u8; 4];
+    for (i, s) in driving_surface.iter_mut().enumerate() {
+        *s = u8_at(payload, base + surf_off + i)?;
+    }
 
     l.speed_kmh = speed_kmh;
     l.throttle = throttle;
@@ -128,6 +149,7 @@ pub fn parse_car_telemetry(payload: &[u8], h: &Header, l: &mut Latest) -> Option
     l.rpm = rpm;
     l.tyre_surface_temps = surface;
     l.tyre_inner_temps = inner;
+    l.surface_types = driving_surface;
     Some(())
 }
 
@@ -328,10 +350,10 @@ pub fn parse_session(payload: &[u8], l: &mut Latest) -> Option<bool> {
 
 // ── Event (id 3): flashbacks and the player's penalties ──
 // The body is a 4-character code, then a union whose layout depends on it
-// (2026 field list; unchanged from 2025 for these two):
+// (2026 field list; unchanged from 2025 for the first two):
 //   FLBK  u32 flashbackFrameIdentifier, f32 flashbackSessionTime
 //   PENA  u8 penaltyType, u8 infringementType, u8 vehicleIdx, …
-// Only these two matter here; any other code is ignored (returns None).
+// Only these matter here; any other code is ignored (returns None).
 pub fn parse_event(payload: &[u8], h: &Header, l: &mut Latest) -> Option<()> {
     let code = payload.get(0..4)?;
     match code {
@@ -353,21 +375,27 @@ pub fn parse_event(payload: &[u8], h: &Header, l: &mut Latest) -> Option<()> {
     }
 }
 
-// ── Car Damage (id 10): per-wheel tyre wear % for the player car ──
+// ── Car Damage (id 10): per-wheel tyre wear and damage % for the player car ──
 // `m_tyresWear[4]` (f32 %, wheel order RL RR FL FR) opens each CarDamageData
-// struct, so only the stride — which locates the player's slice — matters. Derive
-// it from the payload (as parse_participants_ai does) so a struct-size change in a
+// struct and `m_tyresDamage[4]` (u8 %) follows it at @16, in 2025 and 2026 alike
+// — so only the stride, which locates the player's slice, matters. Derive it
+// from the payload (as parse_participants_ai does) so a struct-size change in a
 // future format revision degrades to "no wear" instead of a misaligned read.
 pub fn parse_car_damage(payload: &[u8], h: &Header, l: &mut Latest) -> Option<()> {
     let cars = [h.max_cars(), 24]
         .into_iter()
-        .find(|&c| payload.len() % c == 0 && payload.len() / c >= 16)?;
+        .find(|&c| payload.len() % c == 0 && payload.len() / c >= 20)?;
     let base = h.player_car_index as usize * (payload.len() / cars);
     let mut wear = [0.0f32; 4];
     for (i, w) in wear.iter_mut().enumerate() {
         *w = f32_at(payload, base + i * 4)?;
     }
+    let mut damage = [0u8; 4];
+    for (i, d) in damage.iter_mut().enumerate() {
+        *d = u8_at(payload, base + 16 + i)?;
+    }
     l.tyre_wear = wear;
+    l.tyre_damage = damage;
     Some(())
 }
 
@@ -465,9 +493,11 @@ mod tests {
         let mut l2 = Latest::default();
         l2.front_slip_angle = 0.125;
         l2.sideslip = 0.5;
-        let before2 = (l2.front_slip_angle, l2.sideslip);
+        l2.slip_ratios = [0.1, 0.2, 0.3, 0.4];
+        l2.front_lat_forces = [1.0, 2.0];
+        let before2 = (l2.front_slip_angle, l2.sideslip, l2.slip_ratios, l2.front_lat_forces);
         assert!(parse_motion_ex(&vec![0u8; 100], &mut l2).is_none());
-        assert_eq!((l2.front_slip_angle, l2.sideslip), before2);
+        assert_eq!((l2.front_slip_angle, l2.sideslip, l2.slip_ratios, l2.front_lat_forces), before2);
 
         let mut l3 = Latest::default();
         l3.track_id = 7;
@@ -656,12 +686,20 @@ mod tests {
         // localVelocity X@132, Z@140
         put_f32(&mut p, 132, 2.0);
         put_f32(&mut p, 140, 50.0);
+        // slipRatio @64: a one-wheel lock on the inside front (FL) and spin on
+        // the inside rear (RR) — each must land in its own slot, unaveraged.
+        put_f32(&mut p, 64 + 8, -0.20); // FL
+        put_f32(&mut p, 64 + 12, -0.02); // FR
+        put_f32(&mut p, 64 + 4, 0.30); // RR
         let mut l = Latest::default();
         assert!(parse_motion_ex(&p, &mut l).is_some());
         assert!((l.front_slip_angle - 0.15).abs() < 1e-6);
         assert!((l.rear_slip_angle - 0.05).abs() < 1e-6);
         assert!((l.front_lat_force - 7000.0).abs() < 1e-3);
         assert!((l.sideslip - 2.0f32.atan2(50.0)).abs() < 1e-6);
+        assert_eq!(l.front_slip_angles, [0.10, 0.20]);
+        assert_eq!(l.front_lat_forces, [3000.0, 4000.0]);
+        assert_eq!(l.slip_ratios, [0.0, 0.30, -0.20, -0.02]);
     }
 
     /// A Session body of the given length (724 = 2025, 897 = 2026) with the
@@ -788,5 +826,85 @@ mod tests {
         assert_eq!(l.driver_status, 3);
         assert!((l.lap_distance - 1234.0).abs() < 1e-3);
         assert_eq!(l.lap_number, 4);
+    }
+
+    /// The surface code closes the Car Telemetry struct, which is one byte
+    /// shorter in 2026 — so it moves with the format, and must be read from the
+    /// player's own slice.
+    #[test]
+    fn surface_types_follow_the_format() {
+        let mut p = vec![0u8; CAR_TELEM_STRIDE_2026 * 24];
+        let base = CAR_TELEM_STRIDE_2026; // player 1
+        p[base + 55..base + 59].copy_from_slice(&[0, 7, 1, 4]); // RL tarmac, RR grass, FL kerb, FR gravel
+        let mut l = Latest::default();
+        assert!(parse_car_telemetry(&p, &hdr(6, 1), &mut l).is_some());
+        assert_eq!(l.surface_types, [0, 7, 1, 4]);
+
+        let mut p = vec![0u8; CAR_TELEM_STRIDE_2025 * 24];
+        p[56..60].copy_from_slice(&[11, 11, 6, 9]);
+        let mut h = hdr(6, 0);
+        h.packet_format = 2025;
+        let mut l = Latest::default();
+        assert!(parse_car_telemetry(&p, &h, &mut l).is_some());
+        assert_eq!(l.surface_types, [11, 11, 6, 9]);
+    }
+
+    #[test]
+    fn motion_reads_the_g_forces_in_both_formats() {
+        let mut b = vec![0u8; MOTION_STRIDE_2026];
+        b[36..38].copy_from_slice(&(1200i16).to_le_bytes());
+        b[38..40].copy_from_slice(&(-4500i16).to_le_bytes());
+        let mut l = Latest::default();
+        assert!(parse_motion(&b, &hdr(0, 0), &mut l).is_some());
+        assert!((l.lateral_g - 1.2).abs() < 1e-6);
+        assert!((l.longitudinal_g + 4.5).abs() < 1e-6);
+
+        let mut b = vec![0u8; MOTION_STRIDE_2025];
+        put_f32(&mut b, 36, 0.8);
+        put_f32(&mut b, 40, 2.25);
+        let mut h = hdr(0, 0);
+        h.packet_format = 2025;
+        let mut l = Latest::default();
+        assert!(parse_motion(&b, &h, &mut l).is_some());
+        assert!((l.lateral_g - 0.8).abs() < 1e-6);
+        assert!((l.longitudinal_g - 2.25).abs() < 1e-6);
+    }
+
+    /// Tyre damage sits right after the four wear floats, in the player's
+    /// slice; the front wheel speeds are Motion Ex's fourth array.
+    #[test]
+    fn car_damage_reads_tyre_damage_and_motion_ex_the_wheel_speeds() {
+        let stride = 46; // CarDamageData, 2026
+        let mut p = vec![0u8; stride * 22];
+        let base = 3 * stride;
+        put_f32(&mut p, base + 8, 12.5); // FL wear
+        p[base + 16..base + 20].copy_from_slice(&[1, 2, 35, 60]);
+        let mut l = Latest::default();
+        assert!(parse_car_damage(&p, &hdr(10, 3), &mut l).is_some());
+        assert_eq!(l.tyre_damage, [1, 2, 35, 60]);
+        assert_eq!(l.tyre_wear[2], 12.5);
+        assert_eq!(crate::telemetry::state::Snapshot::ffb(&l).disc.tyre_damage, [35, 60]);
+
+        let mut ex = vec![0u8; 240];
+        put_f32(&mut ex, 56, 61.0);
+        put_f32(&mut ex, 60, 62.5);
+        let mut l = Latest::default();
+        assert!(parse_motion_ex(&ex, &mut l).is_some());
+        assert_eq!(l.front_wheel_speeds, [61.0, 62.5]);
+    }
+
+    #[test]
+    fn motion_ex_carries_the_front_longitudinal_forces_and_loads() {
+        let mut p = vec![0u8; 244];
+        put_f32(&mut p, 112 + 8, -2000.0); // lonForce FL
+        put_f32(&mut p, 112 + 12, -3500.0); // lonForce FR
+        put_f32(&mut p, 172 + 8, 5200.0); // vertForce FL
+        put_f32(&mut p, 172 + 12, 2600.0); // vertForce FR
+        let mut l = Latest::default();
+        assert!(parse_motion_ex(&p, &mut l).is_some());
+        assert_eq!(l.front_lon_forces, [-2000.0, -3500.0]);
+        assert!((l.front_lon_force + 5500.0).abs() < 1e-3);
+        assert_eq!(l.front_vert_forces, [5200.0, 2600.0]);
+        assert!((l.front_vert_force - 7800.0).abs() < 1e-3);
     }
 }

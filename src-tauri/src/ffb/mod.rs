@@ -3,13 +3,19 @@
 //! and drives a DirectInput wheel via SDL2 haptics. Controlled from the React
 //! "Force Feedback" tab through Tauri commands + events.
 
+pub mod effects;
 pub mod engine;
+mod filters;
+mod predictor;
+mod rt;
 pub mod settings;
+pub mod slide_angle;
+pub mod trace;
 pub mod wheel;
 
-pub use engine::{
-    ffb_thread, FfbCommand, FfbGauges, FfbHandle, FfbStatus, FfbTrace, TraceDump,
-};
+pub use engine::{ffb_thread, FfbCommand, FfbGauges, FfbHandle, FfbStatus};
+pub use trace::FfbTrace;
+pub use effects::sanitize_marks;
 pub use settings::FfbSettings;
 pub use wheel::DeviceInfo;
 
@@ -41,6 +47,7 @@ impl FfbSystem {
             cmd_tx: tx,
             running: running.clone(),
             trace: Mutex::new(FfbTrace::default()),
+            marks: ArcSwap::from_pointee(Vec::new()),
         });
         let thread = {
             let handle = handle.clone();

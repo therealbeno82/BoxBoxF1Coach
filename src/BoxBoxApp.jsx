@@ -46,7 +46,7 @@ import {
   publishTelemetry, subscribeTelemetry, getTelemetry,
   useLiveTelemetry, useTelemetryIdentity,
 } from "./lib/telemetryStore.js";
-import { useFfbEngine } from "./hooks/useFfbEngine.js";
+import { useFfbEngine, pushBrakeMarks } from "./hooks/useFfbEngine.js";
 import { invoke } from "@tauri-apps/api/core";
 
 // Guard the `invoke` calls so `npm run dev` in a browser doesn't throw.
@@ -2174,6 +2174,14 @@ export default function BoxBoxApp({ onOpenCalibrator }) {
   const liveCalls = useMemo(
     () => (liveRefMismatch ? [] : announceCalls),
     [liveRefMismatch, announceCalls]);
+  // The FFB tab's Brake Marker taps the wheel at the same brake points the radio
+  // calls, and falls silent with them: no reference, or one the coach won't use,
+  // sends an empty list. At the brake point itself, not the call's lead — a tap
+  // in the hands takes no time to say. (The engine sanitises and sorts.)
+  const brakeMarks = useMemo(
+    () => liveCalls.filter(c => c.type === "brake").map(c => c.atPct),
+    [liveCalls]);
+  useEffect(() => { pushBrakeMarks(brakeMarks); }, [brakeMarks]);
   // Identity of the call set `announcedRef`'s fired-set belongs to. Kept here so
   // the announcement effect can clear the set in the SAME run that fires calls,
   // rather than in a later effect that re-armed what had just fired.
