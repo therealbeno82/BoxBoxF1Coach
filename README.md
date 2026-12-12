@@ -18,60 +18,59 @@ on the default livery. Team skins restyle the whole app.</sub>
 
 ---
 
-## What's new in 4.2.0
+## What's new in 4.3.0
 
 > Found a problem? Report it on the [Discord](https://discord.gg/2bZGXGBZj9) or the
 > [issue tracker](https://github.com/therealbeno82/BoxBoxF1Coach/issues). For force feedback,
 > attach an **Export trace** file (see [Tuning the force feedback](#tuning-the-force-feedback)).
 
-**Force feedback, rebuilt for direct drive.**
-- **The wheel is updated on its own clock**, 200 times a second by default. In 4.1 it was
-  updated once per game packet, a staircase of 60 steps a second that a direct-drive base
-  feels as grain or "cogging".
-- **A smooth curve between the game's frames** (*Frame Interpolation → Cubic*), with the
-  old behaviour one click away for comparison.
-- **New settings:** Slew Limit, Damper, Reconstruction Delay.
-- **New diagnostics:** the game's real frame rate, update timing, and an exportable output
-  trace.
-
-See [Tuning the force feedback](#tuning-the-force-feedback).
-
-**FFB safety fixes:**
-- The force could stay on, with a green light, after the game took the wheel.
-- Releasing *Test force* mid-drive could snap the wheel.
-- *Test force* ignored your Max Output cap.
-- An imported or hand-edited profile could carry values that reverse the steering force.
-  Every setting is now clamped to its slider's range.
+**Force feedback that tells you where the front grip ends.**
+- **Two tyre models.** *Classic* is unchanged. *Aligning* builds the steering force from each
+  front tyre's aligning torque, which goes light as the tyre starts to slide.
+- **The app learns the game's tyre curve while you drive.** With Collapse Angle on *Auto* or
+  *Per Tyre*, the slip angle where the front tyres let go is measured from the game's own
+  tyre forces instead of being set by hand. It moves with the conditions (further out in the
+  wet) and with load. Slicks, inters and wets each keep their own.
+- **Limit Cue** (off by default): the wheel eases off as each front tyre passes its peak
+  grip. A **FRONT LIMIT** gauge shows how close you are. *Scrub Trigger → Tyre limit* starts
+  the scrub rumble at the same point.
+- **Grip Compensation** (off by default) gives back about two thirds of the weight the wheel
+  loses in the wet.
+- **An EFFECTS panel**, with a switch for every effect: kerbs, off-track surfaces, gear
+  shifts, an ABS pulse, tyre damage, and a **Brake Marker** that taps the wheel at the
+  coach's brake points. The steering column gets low-speed weight, speed damping and
+  braking weight on the base. New effects start switched off.
+- **Rumble:**
+  - A new **Rear Tyre Lockup** cue, with its own pitch.
+  - A *Software* renderer plays front lockup, rear lockup, wheelspin and scrub each at its
+    own pitch.
+  - A lock on one wheel is no longer halved by averaging it with the other.
+- **Fewer settings.** Slew Limit, Damper, Frame Interpolation, Reconstruction Delay and Load
+  Sensitivity are gone. See [Coming from 4.2?](#tuning-the-force-feedback).
 
 **Coaching:**
-- **The coach works from your first comparable lap.** With no reference picked, your own
-  fastest comparable lap at that track is used automatically (shown as *Auto · your best*),
-  so corner calls and the debrief no longer wait for you to load one.
-- **A live gap to the reference** while you drive.
-- **Where the time went:** a Δt trace in Analytics, corners ranked by time lost with jump
-  buttons, and *Show on lap* from any Coach insight.
+- **Front grip coaching** (Windows). Each lap records how close the front tyres ran to their
+  grip limit:
+  - Analytics gets a **Front grip** trace and can colour the Map by it.
+  - The Coach flags corners where the fronts were past their grip and scrubbing speed, or
+    had grip to spare while you were slower than the reference.
 
-**Laps:**
-- **Driver aids, flashbacks and penalties are recorded** on every lap, read from the game.
-- A lap with a flashback can't be published. Assisted laps show an **Aids** tag on the
-  leaderboards.
+  The app has to learn the tyres for a few corners first. Demo mode doesn't record it.
+- **The reference is your choice.** 4.2 picked your fastest lap automatically, which switched
+  the corner calls on for anyone who opened the app. Now nothing is coached until you pick a
+  reference, and every launch starts with none.
 
 **Fixes:**
-- **2026 sector boundaries were wrong.** Every 2026 session fell back to even thirds for
-  sectors and mini-sectors. They are now read from the game.
-- **Live sector deltas compared against the right track.** They used the best sectors of
-  whichever circuit held your fastest lap overall.
-- **Deleting a lap in Analytics asks first.**
-- **Leaderboards switched off now means no requests at all,** publishing included.
-- **The UDP pill turns green when the game was already running** before the app opened.
-  Settings now says when the telemetry port is taken or the game's UDP Format is wrong.
-- **A crashed voice engine no longer silences the coach** for the rest of the session.
-- **AI coach errors say what went wrong** (no credits, wrong model, rate limit) instead of
-  "check your API key".
-- **Smaller fixes:**
-  - Playback in Analytics no longer redraws the whole app every frame.
-  - Choosing or opening a wheel no longer freezes the window.
-  - The installer is about 4 MB smaller.
+- **The damper never worked on single-axis wheel bases**, the Simucube 2 among them. Windows
+  refused it without saying so. It now works, and drives Speed Damping and Braking on Base.
+- **Wheel effects stopped after about 72 minutes** of running.
+- **Min Force kicked the wheel** every time the force crossed centre.
+- **Export trace could do nothing**, with no error. It now always says what happened, and
+  the file carries your FFB settings and a tyre log.
+- **A screen that crashes shows an error panel** and the rest of the app keeps running.
+  Before, the whole window went blank.
+- **One fault in the live telemetry handling could silence the coach** for the rest of the
+  session.
 
 ---
 
@@ -82,8 +81,8 @@ See [Tuning the force feedback](#tuning-the-force-feedback).
   30 Hz.
 - **Reference-trace comparison** — pick a reference lap (a hot lap you drove, a `.json`
   trace file, or someone else's lap off a leaderboard) and see where you're losing time,
-  corner by corner, sector by sector. Pick nothing and your own fastest comparable lap is
-  used, with a running gap to it while you drive.
+  corner by corner, sector by sector, with a running gap to it while you drive. Picking
+  one is also what switches the coach's corner calls on.
 - **Driving Lines — watch the two laps drive** against each other from four cameras: a
   top-down map, a free-orbit 3D view, an onboard T-Cam from either seat, and a stacked
   Compare showing both seats at once. Both cars are real 3D models on real circuit
@@ -97,8 +96,9 @@ See [Tuning the force feedback](#tuning-the-force-feedback).
   - An **LLM race engineer** acts as a between-lap analyst — a grounded debrief of the lap
     you just completed, plus a next-lap focus.
 - **Force feedback** — a Rust FFB engine drives your wheel from the raw telemetry via SDL2
-  at up to 360 Hz, rebuilding a smooth force from the game's 60 Hz frames, with its own
-  live monitor, a full set of tunable parameters and an exportable output trace.
+  at up to 360 Hz, rebuilding a smooth force from the game's 60 Hz frames. It learns the
+  game's tyre curve as you drive to show where the front grip ends, and adds switchable
+  road, rumble and steering-column effects, a live monitor and an exportable trace.
 - **Voice out** — local **Kokoro** text-to-speech (ONNX, self-hosted, runs offline) so the
   calls come at you as radio, hands on the wheel. There is no voice input.
 - **Speech arbiter** so the engine and the AI never talk over each other — urgent real-time
@@ -241,9 +241,8 @@ readouts and a per-corner time-loss breakdown.
 - Any lap you've driven can be the reference; **⬆ Load** imports `.json` trace files
   (multiple at once) and **⬇ Save** exports the lap on screen so you can share it or keep it
   as a benchmark.
-- **Auto · your best** is the default reference. It's your fastest lap at this circuit
-  that's comparable with the one you're looking at, so the coach works without you loading
-  anything. Pick a lap to override it, or **None** for no reference at all.
+- **None** is the default reference, so nothing is coached until you choose. Picking a
+  reference switches the corner calls, the Coach Log and the debrief on for the session.
 - The reference only counts if it's **comparable** — same circuit, same wet/dry, same
   race-vs-push intent, same compound. If it isn't, the app tells you and withholds both the
   insights *and* the corner calls, since both are derived from that reference.
@@ -251,6 +250,9 @@ readouts and a per-corner time-loss breakdown.
   lap. Where it climbs you're losing time; where it falls you're gaining it.
 - **Most time lost**, under the Driving Lines playback, names the three stretches of the lap
   that gave away the most to the reference. Click one to jump straight there.
+- **Front grip** (Windows) is the front tyres' slip as a share of their grip limit: 100% is
+  the limit. It only appears on laps that recorded it. On the Map, **Colour → Front grip**
+  paints the line with it.
 - Deleting a lap with the 🗑 asks first. The ✕ beside a *loaded* reference only unloads it.
 
 #### Driving Lines
@@ -308,13 +310,16 @@ default; the **Lap analysed** selector pins it to any lap of the session. The de
 analysis is free and instant; the LLM debrief costs an API call and sits behind a button.
 **Show on lap** on any insight opens Analytics with the playback at that spot. If the AI
 debrief fails, the panel says why: no credits, an unknown model, a rate limit or a bad key.
+Laps that recorded front grip get a sixth card, **Grip**: corners where the front tyres were
+past their limit and scrubbing speed, or had grip left while you were slower.
 
 ![Coach — per-channel findings with potential gain, pace by session type and compound, recurring patterns and the next-lap focus](docs/screenshots/coach.png)
 
 ### FFB
 Wheel setup and live monitoring — device and profile pickers, wheel torque and clip meters,
-an output scope, grip gauges, and the full parameter set (strength, output rate, full-scale
-force, load sensitivity and the rest) with hover hints explaining each one.
+an output scope, grip gauges, the tyre model and the learned tyre limit, an EFFECTS panel
+with a switch for every effect, and the full parameter set, with hover hints explaining
+each one.
 
 The wheel is driven by a fixed-rate output loop, **not** by the game's UDP packets. The
 engine rebuilds a smooth force from the game's ~60 Hz physics frames and updates the wheel
@@ -344,9 +349,30 @@ feel.
   Saved **profiles** keep the rate they were saved with, so check Update Rate after loading
   an old profile.
 
-**Coming from 4.2?** The **Damper** slider is gone, and the app no longer adds a damper of
-its own (4.2 added one at 100% unless you turned it down). If the wheel now feels too free,
-add damping in your wheel base's software, or turn on **Speed Damping** in the EFFECTS panel.
+**Coming from 4.2?** Your saved settings carry over, and new settings start at their
+defaults (new effects off).
+
+- The **Damper** slider is gone, and the app no longer adds a damper of its own. 4.2 added
+  one at 100% unless you turned it down. If the wheel now feels too free, add damping in
+  your wheel base's software, or turn on **Speed Damping** in the EFFECTS panel.
+- **Slew Limit**, **Frame Interpolation** and **Reconstruction Delay** are gone. The force
+  is always drawn as a smooth curve half a frame behind the game, which measured best.
+- **Rear Tyre Lockup** is new and on by default. Its pitch starts at 0.8× your front lockup
+  pitch, which is what a rear lock already played.
+
+**Feeling the front grip.** Two settings do most of the work, both in CUES on the Aligning
+model:
+
+- **Collapse Angle → Per Tyre** lets the app learn where each front tyre lets go, at the
+  load it is carrying. Drive a few corners near the limit and its readout shows the angles
+  it has learned.
+- **Weight at Full Slide** sets how much of the steering force is left once a tyre is fully
+  sliding. Above about 60% the force stays flat through the limit and past it, so turn on
+  **Limit Cue** to mark the limit itself. Lower values do make the wheel go light, but the
+  fade starts well before the limit, which can feel like the front giving up too early.
+
+The settings this was developed on (Simucube 2 Sport): Aligning, Per Tyre, Weight at Full
+Slide 70%, Limit Cue 20% from 98%, Full-Scale Force 12,000 N.
 
 **The new settings**
 
@@ -580,9 +606,9 @@ The standing summary lives in [CODE_REVIEW.md](CODE_REVIEW.md). Highlights:
 
 ## Status
 
-**v4.2.0.** Live telemetry, reference comparison, Driving Lines with its four cameras,
+**v4.3.0.** Live telemetry, reference comparison, Driving Lines with its four cameras,
 online leaderboards, the two-layer coach, force feedback and voice out all work. See
-[What's new](#whats-new-in-420) for what changed in this release.
+[What's new](#whats-new-in-430) for what changed in this release.
 
 Known limitations worth stating plainly:
 
