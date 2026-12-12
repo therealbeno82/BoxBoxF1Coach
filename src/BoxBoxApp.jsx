@@ -723,7 +723,7 @@ function useLapRecorder(trackName, driver, sessionId, sessionType, demoMode = fa
             sector2Pct, sector3Pct, overtakeActive, activeAeroMode, trackLength,
             tcAssist, absAssist, steeringAssist, brakingAssist, gearboxAssist, racingLineAssist,
             flashbacks, penalties,
-            tyreSurfaceTemps, tyreInnerTemps } = getTelemetry();
+            tyreSurfaceTemps, tyreInnerTemps, frontLimit } = getTelemetry();
     if (typeof lapPct !== "number" || !isFinite(lapPct)) return;
     const buf = bufRef.current;
 
@@ -1030,8 +1030,24 @@ function useLapRecorder(trackName, driver, sessionId, sessionType, demoMode = fa
         // recorded before this existed simply renders flat.
         if (typeof worldY === "number" && isFinite(worldY)) bin.y = worldY;
       }
+      const binKey = Math.round(lapDistance / 10);
+      // Front limit (front slip angle ÷ the angle at peak grip; 1 = at the limit),
+      // the core's live read of the learned tyre curve. Kept as the bin's MAX, not
+      // its last tick: the car sits in a 10 m bin for several ticks and the moment
+      // the fronts went furthest past their grip is the one the coaching is about.
+      // Null until the core's tyre learner is confident, and always on Android.
+      // Not recorded in demo mode — the replay's tyre forces are synthesised from
+      // g, so the index there describes nothing a driver did. A tick with no value
+      // still carries the bin's earlier peak over, or overwriting the bin would
+      // drop it.
+      const lim = !metaRef.current.demoMode && typeof frontLimit === "number" && isFinite(frontLimit)
+        ? frontLimit : null;
+      const prevLim = buf.bins.get(binKey)?.frontLimit;
+      if (lim != null || typeof prevLim === "number") {
+        bin.frontLimit = Math.round(Math.max(lim ?? -Infinity, prevLim ?? -Infinity) * 100) / 100;
+      }
       const before = buf.bins.size;
-      buf.bins.set(Math.round(lapDistance / 10), bin);
+      buf.bins.set(binKey, bin);
       // Bump ONLY when a new bin lands. Overwriting the bin the car is currently
       // inside doesn't add a sample, so it must not force a rebuild — see
       // currentLap below, and recordedPath for the same pattern on the map.

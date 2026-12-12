@@ -30,7 +30,9 @@ import { pedalT, pedalColor, posAtFrac, posAtFracSmooth, headingAtDeg, catmullRo
          buildEvenPath } from "../lib/racingLine.js";
 import TrackCamView from "./TrackCamView.jsx";
 import TrackOrbitView from "./TrackOrbitView.jsx";
+import Hint from "./Hint.jsx";
 import { useViewport } from "../hooks/useViewport.jsx";
+import { usePersistentState } from "../hooks/usePersistentState.js";
 import { recordedTimeAxis, integratedTimeAxis } from "../lib/timeAxis.js";
 import { usePlayhead, setPlayhead } from "../lib/playheadStore.js";
 
@@ -51,30 +53,56 @@ function curveSeg(a, b, p0, p3) {
   return ` C ${c1x.toFixed(1)},${c1z.toFixed(1)} ${c2x.toFixed(1)},${c2z.toFixed(1)} ${b.x.toFixed(1)},${b.z.toFixed(1)}`;
 }
 
-// Split a line's points into a handful of quantised-colour paths so the driven
-// line renders as a smooth throttle/brake gradient with only ~BUCKETS DOM nodes
-// (one <path> per colour bucket, each a bundle of M/C subpaths) rather than one
-// element per segment — cheap enough to survive the per-frame camera pan.
-function drivenGradientPaths(pts, maxPts = 600, buckets = 16) {
+// Split a line's points into a handful of colour-keyed paths so the driven line
+// renders as a colour-coded trace with only one DOM node per distinct colour
+// (each a bundle of M/C subpaths) rather than one element per segment — cheap
+// enough to survive the per-frame camera pan. `colorAt(point)` names the colour
+// of the segment ending at `point`, and MUST quantise: every distinct string it
+// returns is another <path>.
+function drivenGradientPaths(pts, colorAt, maxPts = 600) {
   if (!pts || pts.length < 2) return [];
   const step = Math.max(1, Math.floor(pts.length / maxPts));
   const idxs = [];
   for (let i = 0; i < pts.length; i += step) idxs.push(i);
   if (idxs[idxs.length - 1] !== pts.length - 1) idxs.push(pts.length - 1);
   const at = (k) => pts[idxs[clamp(k, 0, idxs.length - 1)]];
-  const byBucket = new Map(); // bucket → concatenated subpath string
+  const byColor = new Map(); // colour → concatenated subpath string
   for (let k = 1; k < idxs.length; k++) {
     const a = pts[idxs[k - 1]], b = pts[idxs[k]];
-    const t = pedalT(b.throttle, b.brake);
-    const bucket = Math.round(t * (buckets - 1));
+    const color = colorAt(b);
     const seg = ` M ${a.x.toFixed(1)},${a.z.toFixed(1)}` + curveSeg(a, b, at(k - 2), at(k + 1));
-    byBucket.set(bucket, (byBucket.get(bucket) || "") + seg);
+    byColor.set(color, (byColor.get(color) || "") + seg);
   }
   const out = [];
-  for (const [bucket, d] of byBucket)
-    out.push({ d: d.trim(), color: pedalColor(bucket / (buckets - 1)) });
+  for (const [color, d] of byColor) out.push({ d: d.trim(), color });
   return out;
 }
+
+// The two ways the driven line can be coloured.
+// Pedals: throttle/brake on the green→yellow→red ramp, in 16 steps.
+const PEDAL_STEPS = 16;
+const pedalColourAt = (p) =>
+  pedalColor(Math.round(pedalT(p.throttle, p.brake) * (PEDAL_STEPS - 1)) / (PEDAL_STEPS - 1));
+// Front grip: the recorder's per-bin peak of the front-limit index (1 = the
+// fronts at the peak of their learned tyre curve), in four bands rather than a
+// ramp — the bands are the coaching (grip left / using it / just past / sliding)
+// and a ramp would blur exactly the 100% line the driver is reading for. A bin
+// with no reading (the core's learner wasn't sure yet) is drawn dim rather than
+// guessed.
+const GRIP_BANDS = [
+  { below: 0.85,     color: "#4d8dff", label: "under 85% of the limit (grip left)" },
+  { below: 1.0,      color: "#2ED573", label: "85–100% (using it)" },
+  { below: 1.1,      color: "#ffb020", label: "100–110% (just past it)" },
+  { below: Infinity, color: "#ff3b4e", label: "over 110% (sliding)" },
+];
+const GRIP_NONE = "#4a5368";
+const gripColourAt = (p) => {
+  const v = p.frontLimit;
+  if (typeof v !== "number" || !Number.isFinite(v)) return GRIP_NONE;
+  return GRIP_BANDS.find((b) => v < b.below).color;
+};
+const GRIP_KEY_TEXT = "Driven line by front grip — how far the front tyres ran into their grip: "
+  + GRIP_BANDS.map((b) => b.label).join(" · ") + " · grey: no reading.";
 
 // ─── Car marker: a top-down F1 silhouette instead of a plain dot ──────────────
 // Drawn in local units with the nose pointing +x, then rotated to the car's
@@ -226,6 +254,9 @@ function buildLines(laps) {
         ...(typeof s.t === "number" && isFinite(s.t) ? { t: s.t } : null),
         throttle: typeof s.throttle === "number" ? s.throttle : null,
         brake:    typeof s.brake    === "number" ? s.brake    : null,
+        // Front limit, for the map's "Front grip" colouring. Absent on most laps
+        // (see GRIP_BANDS), so it rides along only where recorded.
+        ...(typeof s.frontLimit === "number" && isFinite(s.frontLimit) ? { frontLimit: s.frontLimit } : null),
       }));
     const lapLen = pts.reduce((m, p) => Math.max(m, p.dist), 0) || 1;
     const distAt = pts.map(p => p.dist / lapLen);
@@ -526,8 +557,19 @@ export default function DrivingLinesView({
     return { fill, edgeL: poly(L, closed), edgeR: poly(R, closed) };
   }, [trackModel]);
 
-  // Driven line as a throttle/brake gradient (green full-throttle → red full-brake).
-  const compGrad = useMemo(() => (compLine ? drivenGradientPaths(compLine.pts) : []), [compLine]);
+  // Driven line colouring: the throttle/brake gradient (green full-throttle → red
+  // full-brake), or — for a lap that recorded the front-limit channel — how far
+  // the fronts ran into their grip. The choice is remembered, but only ever
+  // applies to a lap that has the channel; any other lap draws pedals and offers
+  // no toggle, exactly as before the channel existed.
+  const [lineColour, setLineColour] = usePersistentState("f1coach.drivenLineColour", "pedals",
+    { read: (raw) => (raw === "grip" || raw === "pedals" ? raw : undefined) });
+  const compHasGrip = useMemo(
+    () => !!compLine?.pts.some((p) => typeof p.frontLimit === "number"), [compLine]);
+  const gripColours = compHasGrip && lineColour === "grip";
+  const compGrad = useMemo(
+    () => (compLine ? drivenGradientPaths(compLine.pts, gripColours ? gripColourAt : pedalColourAt) : []),
+    [compLine, gripColours]);
   const refPath  = useMemo(() => (refLine  ? linePathD(refLine.pts)  : ""), [refLine]);
 
   // ── Reference brake points: on the ref line, the spot where the driver first
@@ -1024,10 +1066,42 @@ export default function DrivingLinesView({
     </>
   );
 
+  // How the driven line is coloured — offered only for a lap that recorded the
+  // front-limit channel. Map only: the onboard and 3D views draw the line their
+  // own way. Defined once and placed beside the legend in both layouts. Its
+  // `pointerEvents` undoes the desktop delta box's `none` (the box is a read-out
+  // over a draggable map; this is the one thing in it that takes a click).
+  const colourToggle = compHasGrip && camMode === "map" && (
+    <span role="group" aria-label="Colour the driven line by"
+      style={{display:"flex",alignItems:"center",gap:3,pointerEvents:"auto",flex:"none"}}>
+      {!phone && <span style={{fontSize:9,letterSpacing:1,color:"#5b6478",textTransform:"uppercase",marginRight:3}}>Colour</span>}
+      {[["pedals","Pedals"],["grip","Front grip"]].map(([m,l]) => (
+        <button key={m} type="button" aria-pressed={lineColour===m} onClick={()=>setLineColour(m)}
+          title={m === "grip" ? GRIP_KEY_TEXT : "Driven line by throttle (green) and brake (red)"}
+          style={{...glassPill(lineColour===m),padding:"2px 8px",fontSize:9,
+            // A real target, not a line of text, so no opt-out of the coarse
+            // floor — only its value is set here: 32px, with a width that keeps
+            // each pill's AREA past the 44×44 the floor protects (see the camera
+            // pills). A fine pointer keeps the compact pill.
+            ...(coarse ? {height:32,minHeight:32,minWidth:64} : {minHeight:0,height:20})}}>{l}</button>
+      ))}
+    </span>
+  );
+
   // The line key. Its own overlay on desktop; on a phone one row of the single
-  // combined panel below.
+  // combined panel below. The Driven swatch follows the line's colouring; in the
+  // grip bands it explains them (a hover on desktop, a tap on a phone).
   const legend = (
     <>
+      {gripColours && camMode === "map" ? (
+        <Hint text={GRIP_KEY_TEXT}
+          style={{display:"flex",alignItems:"center",gap:6,fontSize:9,color:"#8b94a8",pointerEvents:"auto"}}>
+          <svg width="20" height="6">
+            {GRIP_BANDS.map((b, i) => (
+              <line key={i} x1={i * 5} y1="3" x2={i * 5 + 5} y2="3" stroke={b.color} strokeWidth="2.5"/>
+            ))}
+          </svg>Driven</Hint>
+      ) : (
       <span style={{display:"flex",alignItems:"center",gap:6,fontSize:9,color:"#8b94a8"}}>
         <svg width="20" height="6">
           <defs><linearGradient id="drivenLegend" x1="0" y1="0" x2="1" y2="0">
@@ -1037,6 +1111,7 @@ export default function DrivingLinesView({
           </linearGradient></defs>
           <line x1="0" y1="3" x2="20" y2="3" stroke="url(#drivenLegend)" strokeWidth="2.5"/>
         </svg>Driven</span>
+      )}
       <span style={{display:"flex",alignItems:"center",gap:6,fontSize:9,color:"#8b94a8"}}>
         <svg width="20" height="6"><line x1="0" y1="3" x2="20" y2="3" stroke={REF_COLOR} strokeWidth="2.5" strokeOpacity="0.7" strokeDasharray="4 8" strokeLinecap="round"/></svg>Reference</span>
       <span style={{display:"flex",alignItems:"center",gap:6,fontSize:9,color:"#8b94a8"}}>
@@ -1050,6 +1125,15 @@ export default function DrivingLinesView({
       {deltaReadout}
       <span style={{width:1,alignSelf:"stretch",background:C.borderStrong}} />
       {legend}
+    </div>
+  );
+  // Desktop: the colour switch is a second row under the key rather than more of
+  // it. The key's box already runs to the camera pills on a narrow window (a
+  // 443px map at 1024 wide), so widening it by the switch would push it across
+  // them; under it, the row is clear of the pills (which end 47px down).
+  const colourBox = colourToggle && (
+    <div style={{...overlayBox,right:10,top:48,display:"flex",alignItems:"center",padding:"4px 8px"}}>
+      {colourToggle}
     </div>
   );
 
@@ -1163,6 +1247,9 @@ export default function DrivingLinesView({
         <div style={{display:"flex",alignItems:"center",gap:8}}>{zoomControls}</div>
       )}
       <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",gap:8}}>{legend}</div>
+      {colourToggle && (
+        <div style={{display:"flex",alignItems:"center",justifyContent:"flex-end",gap:8}}>{colourToggle}</div>
+      )}
       {segInner}
     </div>
   );
@@ -1385,6 +1472,7 @@ export default function DrivingLinesView({
         {/* Camera mode (top-centre) + live delta / line legend (top-right) */}
         {!phone && camPills}
         {!phone && deltaBox}
+        {!phone && colourBox}
 
         {trackModel === null && (
           <div style={{position:"absolute",inset:0,display:"flex",alignItems:"center",justifyContent:"center",zIndex:2,

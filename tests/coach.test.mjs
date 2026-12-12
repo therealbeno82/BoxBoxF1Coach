@@ -81,6 +81,100 @@ test("OpenRouter failures are described by cause", () => {
   assert.match(describeOpenRouterError(503), /HTTP 503/);
 });
 
+// ── Front grip ──
+// The driven lap is the reference lap itself with a stretch altered, so every
+// other channel is identical and nothing but the injected deficit can cost time
+// (BRAKING/THROTTLE/GEAR/ERS all need the two laps' inputs to differ).
+function withGrip(lap, from, to, limit, dSpeed, elsewhere = 0.95) {
+  return {
+    ...lap,
+    samples: lap.samples.map((s) => (s.dist >= from && s.dist <= to
+      ? { ...s, frontLimit: limit, speed: s.speed + dSpeed }
+      : { ...s, frontLimit: elsewhere })),
+  };
+}
+// The first `len` metres of the lap where every sample passes `ok`.
+function findStretch(samples, len, ok) {
+  let start = null;
+  for (const s of samples) {
+    if (!ok(s)) { start = null; continue; }
+    if (start == null) start = s.dist;
+    if (s.dist - start >= len) return [start, s.dist];
+  }
+  return null;
+}
+
+test("fronts past their grip with a speed deficit is a GRIP finding", () => {
+  const ref = demoLap(3);
+  const [from, to] = findStretch(ref.samples, 150, (s) => s.dist > 500 && s.speed > 100 && s.speed < 220);
+  const a = analyzeLap(withGrip(ref, from, to, 1.2, -8).samples, ref.samples);
+  assert.equal(a.hasGrip, true);
+  assert.ok(a.findings.GRIP.length > 0, "a GRIP finding");
+  const f = a.findings.GRIP[0];
+  assert.ok(f.d >= from - 25 && f.d <= to + 25, `at ${f.d} within ${from}–${to}`);
+  assert.match(f.text, /past their grip \(120% of the limit\)/);
+  assert.equal(f.delta, "120%");
+  assert.ok(a.channelTime.GRIP > 0);
+});
+
+test("fronts with grip left mid-corner, off the pedals and down on speed, is a GRIP finding", () => {
+  const ref = demoLap(3);
+  // Long enough that a whole 50 m analysis window sits inside it: a row reads the
+  // PEAK over its window, so one that also reaches the 0.95 either side is not
+  // "grip left" — correctly, since the fronts did reach their limit in it.
+  const [from, to] = findStretch(ref.samples, 100,
+    (s) => s.dist > 300 && s.brake < 5 && s.throttle < 90 && s.speed > 60);
+  const a = analyzeLap(withGrip(ref, from, to, 0.75, -7).samples, ref.samples);
+  assert.ok(a.findings.GRIP.length > 0, "a GRIP finding");
+  const f = a.findings.GRIP[0];
+  assert.match(f.text, /peaked at 75% of their grip while you were 7 km\/h down on the reference/);
+  // The same deficit with the fronts AT their limit has nothing to say about grip.
+  const atLimit = analyzeLap(withGrip(ref, from, to, 0.95, -7).samples, ref.samples);
+  assert.equal(atLimit.findings.GRIP.length, 0);
+  assert.ok(atLimit.findings.LINE.length > 0, "the loss is still reported, as LINE");
+});
+
+test("a lap without the channel analyses exactly as before: no GRIP anywhere", async () => {
+  const { buildCoachLog } = await import("../src/lib/coach/coachLog.js");
+  const ref = demoLap(1), lap = demoLap(9);
+  const a = analyzeLap(lap.samples, ref.samples);
+  assert.equal(a.hasGrip, false);
+  assert.deepEqual(Object.keys(a.findings), ["LINE", "BRAKING", "THROTTLE", "ERS", "GEAR"]);
+  assert.deepEqual(Object.keys(a.channelTime), ["LINE", "BRAKING", "THROTTLE", "ERS", "GEAR"]);
+  assert.deepEqual(buildCoachLog(lap, ref.samples, ref.lapTime, {}).channels.map((c) => c.name),
+    ["LINE", "GEAR", "BRAKING", "ERS", "THROTTLE"]);
+  // A channel that never leaves the neutral band adds the GRIP card and changes
+  // nothing else — every other channel's findings and seconds are the same.
+  const neutral = analyzeLap(lap.samples.map((s) => ({ ...s, frontLimit: 0.95 })), ref.samples);
+  assert.equal(neutral.hasGrip, true);
+  assert.deepEqual(neutral.findings.GRIP, []);
+  assert.equal(neutral.channelTime.GRIP, 0);
+  for (const c of Object.keys(a.findings)) {
+    assert.deepEqual(neutral.findings[c], a.findings[c], c);
+    assert.equal(neutral.channelTime[c], a.channelTime[c], c);
+  }
+  assert.equal(buildCoachLog({ ...lap, samples: lap.samples.map((s) => ({ ...s, frontLimit: 0.95 })) },
+    ref.samples, ref.lapTime, {}).channels.at(-1).name, "GRIP");
+});
+
+test("GRIP findings reach the AI evidence text", async () => {
+  const { buildLapEvidence } = await import("../src/lib/lapEvidence.js");
+  const ref = demoLap(3);
+  const [from, to] = findStretch(ref.samples, 150, (s) => s.dist > 500 && s.speed > 100 && s.speed < 220);
+  const ev = buildLapEvidence(withGrip(ref, from, to, 1.2, -8).samples, ref.samples);
+  assert.match(ev, /Front tyres past their grip \(120% of the limit\)/);
+});
+
+test("sanitizeTraceSamples clamps frontLimit and drops a non-finite one", async () => {
+  const { sanitizeTraceSamples } = await import("../src/lib/traceSamples.js");
+  const out = sanitizeTraceSamples([
+    { frontLimit: 4.5 }, { frontLimit: -0.2 }, { frontLimit: 1.234 },
+    { frontLimit: NaN }, { frontLimit: Infinity }, { frontLimit: null }, { speed: 100 },
+  ]);
+  assert.deepEqual(out.map((s) => s.frontLimit), [3, 0, 1.234, undefined, undefined, undefined, undefined]);
+  for (const i of [3, 4, 5, 6]) assert.equal("frontLimit" in out[i], false, `sample ${i} has no key`);
+});
+
 // ── E3: every Coach Log insight carries the distance it's about, for the jump ──
 test("Coach Log insights carry their distance into the lap", async () => {
   const { buildCoachLog } = await import("../src/lib/coach/coachLog.js");

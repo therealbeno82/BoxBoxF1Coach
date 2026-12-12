@@ -22,6 +22,14 @@ export function sanitizeTraceSamples(samples) {
     if (typeof out.brake    === "number") out.brake    = clamp(out.brake, 0, 100);
     if (typeof out.steer    === "number") out.steer    = clamp(out.steer, -100, 100);
     if (typeof out.gear     === "number") out.gear     = clamp(Math.round(out.gear), -1, 8);
+    // Front limit: slip angle ÷ the angle at peak grip (1 = at the limit). 3× is
+    // far past anything a tyre that is still turning the car reports, so it is
+    // the ceiling; a NaN/Infinity (a hand-edited file, or JSON that wrote one as
+    // null) is no reading at all rather than a wrong one, so the key goes.
+    if ("frontLimit" in out) {
+      if (typeof out.frontLimit === "number" && Number.isFinite(out.frontLimit)) out.frontLimit = clamp(out.frontLimit, 0, 3);
+      else delete out.frontLimit;
+    }
     return out;
   });
 }
