@@ -1881,38 +1881,19 @@ export default function BoxBoxApp({ onOpenCalibrator }) {
   }), [telId.tyreVisual, drivenTrackName, sessionTypeLabel]);
 
   // ── The reference ────────────────────────────────────────────────────────
-  // `activeTraceId` is the driver's explicit choice: a trace or lap id, the string
-  // "none" (no reference, on purpose), or null — AUTO, the default.
+  // ONLY ever the driver's own choice: a loaded trace or a lap picked in Analytics,
+  // by id; null = no reference. Nothing is picked on the driver's behalf.
   //
-  // Auto picks the driver's own fastest COMPARABLE lap here: this circuit, the same
-  // side of the demo line, game-valid (all via trackLaps), with a real trace, and
-  // passing matchReference against what's being driven or analysed (same dry/wet,
-  // session type and compound). Without it, nothing was coached until a reference
-  // had been loaded by hand: no corner calls, an empty Coach Log, no debrief — on
-  // exactly the laps where the driver's own best is the obvious benchmark.
-  //
-  // It skips the lap under analysis, since a lap measured against itself finds
-  // nothing; so when the newest lap is a new best, the previous best becomes the
-  // reference for it. An explicit choice always wins, "none" included.
-  const explicitTrace = useMemo(
-    () => (activeTraceId && activeTraceId !== "none"
-      ? [...refTraces, ...storedLaps].find(t=>t.id===activeTraceId)||null : null),
+  // There was an automatic pick (the fastest comparable lap on this circuit) and it
+  // was removed on purpose. Everything coached hangs off the reference — the zones,
+  // and so the spoken corner calls, the Coach Log and the debrief — so an automatic
+  // one switched the radio on for drivers who had opened the app only for the FFB
+  // or Analytics. Choosing a reference is also choosing what to practise against,
+  // which is the driver's call to make. Session state only: every launch starts
+  // with no reference and a silent radio.
+  const activeTrace = useMemo(
+    () => (activeTraceId ? [...refTraces, ...storedLaps].find(t=>t.id===activeTraceId)||null : null),
     [refTraces, storedLaps, activeTraceId]);
-  const autoTrace = useMemo(() => {
-    if (activeTraceId != null) return null;
-    const subject = coachLap || liveProfileLap;
-    let best = null;
-    for (const l of trackLaps) {
-      if (l.id === coachLap?.id || !(l.lapTime > 0)) continue;
-      if (!Array.isArray(l.samples) || l.samples.length < 50) continue;
-      if (best && l.lapTime >= best.lapTime) continue;
-      const m = matchReference(subject, l, { drivenTrack: drivenTrackName });
-      if (m && !m.ok) continue;
-      best = l;
-    }
-    return best;
-  }, [activeTraceId, trackLaps, coachLap, liveProfileLap, drivenTrackName]);
-  const activeTrace = explicitTrace || autoTrace;
 
   // Strategy zones are DERIVED FROM the active reference — braking, lift-and-coast,
   // and ERS-mode (by-mode) zones detected from its throttle, brake + ERS channels.
@@ -2071,7 +2052,7 @@ export default function BoxBoxApp({ onOpenCalibrator }) {
 
   // Comparison lap for the Compare screen — defaults to the live lap; can also be
   // any lap driven this session. (The id state itself is declared further up,
-  // beside the reference: the auto-reference needs to know the coached lap.)
+  // beside the coached-lap selection that shares it.)
   const comparisonLap = useMemo(
     () => comparisonLapId === "live" ? currentLap : (storedLaps.find(s => s.id === comparisonLapId) || null),
     [comparisonLapId, currentLap, storedLaps]);
@@ -2170,8 +2151,8 @@ export default function BoxBoxApp({ onOpenCalibrator }) {
   //     muted" against a race lap the driver hadn't asked about. Idle, every field
   //     below is null, every rule fails open, and only a wrong-circuit reference
   //     can still flag — which is exactly what should flag with no lap running.
-  // (liveProfileLap — the live car's profile — is declared up with the reference,
-  // which the auto-reference needs it for.)
+  // (liveProfileLap — the live car's profile — is declared further up, just above
+  // the reference.)
 
   const liveRefMatch = useMemo(
     () => matchReference(liveProfileLap, activeTrace, { drivenTrack: drivenTrackName }),
@@ -2720,7 +2701,7 @@ export default function BoxBoxApp({ onOpenCalibrator }) {
           sessionLabel={sessionTypeLabel}
           liveLapNumber={liveLapNumber}
           laps={storedLaps} sessionId={sessionId} liveMini={readLiveMini()} demoMode={fakeMode}
-          activeTrace={activeTrace} refIsAuto={!explicitTrace && !!autoTrace} lastAdvice={lastAdvice} refMismatch={liveRefMismatch}
+          activeTrace={activeTrace} lastAdvice={lastAdvice} refMismatch={liveRefMismatch}
           audioOn={audioOn} onToggleAudio={()=>setAudioOn(a=>!a)}
           focusAudioOn={focusAudioOn} onToggleFocusAudio={()=>setFocusAudioOn(a=>!a)}
           onOpenSetup={openSetupForLap} onResetSessionLaps={resetSessionLaps}
@@ -2743,7 +2724,7 @@ export default function BoxBoxApp({ onOpenCalibrator }) {
           trackName={trackName} sessionLabel={sessionTypeLabel} demoMode={fakeMode}
           laps={sessionLaps} comparisonLap={comparisonLap}
           referenceSources={referenceSources}
-          referenceId={activeTraceId} onSelectReference={setActiveTraceId} autoReference={autoTrace}
+          referenceId={activeTraceId} onSelectReference={setActiveTraceId}
           comparisonSources={sessionLaps}
           comparisonId={comparisonLapId} onSelectComparison={setComparisonLapId}
           onLoadTrace={loadTrace} onRemoveTrace={removeTrace}

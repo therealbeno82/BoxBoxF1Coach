@@ -144,9 +144,6 @@ export default function AnalyticsScreen({
   trackName, sessionLabel, laps = [],
   comparisonLap,
   referenceSources = [], referenceId, onSelectReference, onLoadTrace, onRemoveTrace,
-  // The lap the hub picked when no reference was chosen (your fastest comparable
-  // lap here), or null. Shown in the "Auto" option so it's clear what is running.
-  autoReference = null,
   comparisonSources = [], comparisonId, onSelectComparison, onDeleteLap, onExportLap, onPublishLap,
   labelFor = (s) => s?.id, onOpenSetup,
   tracesSlot, linesSlot,
@@ -249,11 +246,12 @@ export default function AnalyticsScreen({
           <label style={{ fontSize: phone ? 8 : 9, letterSpacing: phone ? 1 : 2, color: C.textDim, textTransform: "uppercase", fontWeight: 600 }}>Reference Lap</label>
           <div style={{ display: "flex", gap: phone ? 5 : 8 }}>
             <div style={{ position: "relative", flex: 1, minWidth: 0 }}>
-              {/* "" = AUTO (null in the hub), "none" = deliberately no reference. */}
+              {/* "" = no reference (null in the hub). There is deliberately no
+                  automatic pick: the reference turns on the corner calls, so the
+                  driver chooses it — see the reference block in BoxBoxApp. */}
               <select value={referenceId || ""} onChange={(e) => onSelectReference(e.target.value || null)} style={selectStyle("#ffffff", phone)}
                 aria-label="Reference lap">
-                <option value="">{autoReference ? `Auto · your best — ${labelFor(autoReference)}` : "Auto · your best (none yet)"}</option>
-                <option value="none">None — no reference</option>
+                <option value="">None — no reference</option>
                 {referenceSources.map((s) => <option key={s.id} value={s.id}>{labelFor(s)}</option>)}
               </select>
               <span style={phone ? caretPhone : caret}>▾</span>
