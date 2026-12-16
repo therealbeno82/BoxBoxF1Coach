@@ -16,7 +16,8 @@
     "tauri:dev": "tauri dev",
     "tauri:build": "tauri build",
     "deploy:functions": "node scripts/deploy-functions.mjs",
-    "test": "node --test --import ./tests/setup.mjs \"tests/*.test.mjs\""
+    "test": "node --test --import ./tests/setup.mjs \"tests/*.test.mjs\"",
+    "test:storage": "node --test --import ./tests/setup.mjs \"tests/integration/*.test.mjs\""
   },
   "dependencies": {
     "@huggingface/transformers": "^3.8.1",
@@ -31,6 +32,7 @@
   "devDependencies": {
     "@tauri-apps/cli": "^2.11.3",
     "@vitejs/plugin-react": "^4.3.4",
+    "fake-indexeddb": "^6.2.9",
     "vite": "^6.0.7"
   }
 }

@@ -7,7 +7,9 @@
 //       RIGHT = the grouped FFB parameter sliders (with hover hints).
 // All data comes from the useFfbEngine hook (Tauri commands + events).
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { createWheelTest } from "../../lib/wheelTest.js";
 import { C, FONT, eyebrow, accentBar } from "../../lib/ui/tokens.js";
 import { sessionTypeName, clamp } from "../../lib/format.js";
 import { inTauri } from "../../lib/env.js";
@@ -596,6 +598,40 @@ export default function FfbScreen({ ffb }) {
   const gauges = useFfbGauges();
   const [scopeCh, setScopeCh] = useState("torque");
   const [newProfile, setNewProfile] = useState("");
+  const [testError, setTestError] = useState("");
+  const test = useMemo(() => createWheelTest(
+    (action, id) => invoke("ffb_test", { action, id }),
+    (e) => setTestError(String(e?.message || e)),
+  ), []);
+  const canTest = enabled && status.deviceOpen && status.healthy;
+  useEffect(() => {
+    if (!canTest) return;
+    window.addEventListener("blur", test.stop);
+    window.addEventListener("pagehide", test.stop);
+    document.addEventListener("visibilitychange", test.stop);
+    return () => {
+      test.stop();
+      window.removeEventListener("blur", test.stop);
+      window.removeEventListener("pagehide", test.stop);
+      document.removeEventListener("visibilitychange", test.stop);
+    };
+  }, [canTest, status.activeIndex, test]);
+  const holdTest = (action) => ({
+    disabled: !canTest,
+    onPointerDown(e) {
+      if (!e.isPrimary || e.button !== 0 || !canTest) return;
+      e.currentTarget.setPointerCapture(e.pointerId);
+      setTestError("");
+      test.start(action);
+    },
+    onPointerMove(e) {
+      const r = e.currentTarget.getBoundingClientRect();
+      if (!(e.buttons & 1) || e.clientX < r.left || e.clientX > r.right ||
+          e.clientY < r.top || e.clientY > r.bottom) test.stop();
+    },
+    onPointerUp: test.stop, onPointerCancel: test.stop, onLostPointerCapture: test.stop,
+    onBlur: test.stop, onContextMenu: test.stop,
+  });
 
   const g = gauges || {};
   const [stateLabel, stateColor] = RUN_STATE[g.runState ?? 0] || RUN_STATE[0];
@@ -635,14 +671,17 @@ export default function FfbScreen({ ffb }) {
         );
       })}
       {status.error ? <div style={{ fontSize: 11, color: C.red, lineHeight: 1.6 }}>{status.error}</div> : null}
+      {(testError || ffb.commandError) && <div role="alert" style={{ fontSize: 11, color: C.red }}>
+        {testError || ffb.commandError}
+      </div>}
       <div style={{ display: "flex", gap: 8 }}>
         <button title="Sends a constant force so you can confirm the wheel responds, independent of telemetry."
-          onMouseDown={() => setSetting("testForce", 0.25)} onMouseUp={() => setSetting("testForce", 0)} onMouseLeave={() => setSetting("testForce", 0)}
+          {...holdTest("force")}
           style={{ ...miniBtn({ flex: 1, padding: "8px 10px", border: `1px solid ${C.blue}`, background: "#16243f", color: "#fff" }) }}>
           Test force (hold)
         </button>
         <button title="Vibrates the wheel at the Front Lockup Pitch frequency through the selected Rumble Renderer — confirms the rumble channel works on your base."
-          onMouseDown={() => setSetting("testRumble", 0.5)} onMouseUp={() => setSetting("testRumble", 0)} onMouseLeave={() => setSetting("testRumble", 0)}
+          {...holdTest("rumble")}
           style={{ ...miniBtn({ flex: 1, padding: "8px 10px" }) }}>
           Test rumble (hold)
         </button>

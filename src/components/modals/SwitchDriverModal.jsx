@@ -37,7 +37,8 @@ export default function SwitchDriverModal({ drivers = [], activeDriver, activeLa
     // is the real fix and a separate piece of work.)
     Promise.all(drivers.map(async (d) => [
       d.name,
-      rosterStats(d.name === activeDriver && activeLaps ? activeLaps : await lapStore.getLaps(d.name)),
+      d.name === activeDriver && activeLaps ? rosterStats(activeLaps)
+        : await lapStore.getLaps(d.name).then(rosterStats).catch(() => null),
     ])).then((rows) => { if (!cancelled) setStats(Object.fromEntries(rows)); });
     return () => { cancelled = true; };
   }, [drivers, activeDriver, activeLaps]);

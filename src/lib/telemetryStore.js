@@ -108,6 +108,10 @@ let carSetup = null;
 // Updating the module state before notifying means every subscriber — a hook
 // re-render or an imperative per-tick callback — sees the same frame.
 export function publishTelemetry(next) {
+  // A new setup event follows the first frame of a session. Never attach the
+  // previous driver's setup to that frame, especially on leaving demo mode.
+  if (next && snapshot !== EMPTY_TEL && (next.sessionUid !== snapshot.sessionUid ||
+      next.demo !== snapshot.demo || next.trackId !== snapshot.trackId)) carSetup = null;
   if (next && next.setup === undefined) next.setup = carSetup;  // a fresh event payload; ours to tag
   snapshot = next || EMPTY_TEL;
   identity = deriveIdentity(snapshot, identity);

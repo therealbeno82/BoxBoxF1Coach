@@ -241,16 +241,4 @@ export async function exportSessionToFile(laps, { driver, track, sessionType } =
 // Parse a session .json file's text into its laps array. Throws with a readable
 // message on anything that isn't a valid session export, so the caller can surface
 // it. Accepts only files written by exportSessionToFile (kind + laps[] required).
-export function parseSessionLaps(text) {
-  let json;
-  try { json = JSON.parse(text); }
-  catch { throw new Error("Could not parse the file — it isn't valid JSON."); }
-
-  if (!json || json.kind !== SESSION_KIND || !Array.isArray(json.laps)) {
-    throw new Error("Not an F1 Coach session file — use “Save Session” to create one.");
-  }
-  const laps = json.laps.filter(
-    (l) => l && typeof l.lapTime === "number" && Array.isArray(l.samples));
-  if (!laps.length) throw new Error("This session file has no usable laps.");
-  return laps;
-}
+export { parseSession as parseSessionLaps } from "./imports.js";

@@ -611,8 +611,8 @@ impl WheelOutput {
     /// Low-rate liveness probe + self-repair. Call it a couple of times a second
     /// from the FFB loop and always AFTER `send`, which is what drives SDL's
     /// re-acquire and so decides whether the `Start` in here can land. Returns
-    /// true when the published status needs refreshing.
-    pub fn poll_health(&mut self) -> bool {
+    /// true on a status change or repair, even if repair immediately succeeds.
+    pub fn poll_health(&mut self, testing: bool) -> bool {
         let before = self.snapshot();
 
         if self.haptic.is_null() {
@@ -642,6 +642,10 @@ impl WheelOutput {
         // The main effect has stopped while we still hold the handle: something
         // took the device, almost always the game acquiring it as it boots.
         self.healthy = false;
+        // Never restart a stored test level on a reacquired device.
+        if testing {
+            self.send(&FfbSignals::default());
+        }
         if self.rearm() {
             if self.effect_playing() {
                 self.repair.alive();
@@ -651,7 +655,7 @@ impl WheelOutput {
         } else if self.repair.refused_rearm() {
             self.reopen_desired();
         }
-        before != self.snapshot()
+        true
     }
 
     fn release_effects(&mut self) {

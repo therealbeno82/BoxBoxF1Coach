@@ -197,8 +197,13 @@ export default function SettingsScreen({
     if (editingName) {
       // Untouched photo → send undefined so a rename keeps it; otherwise the
       // current form photo (a data URL or null for "removed").
-      const ok = await onEditDriver(editingName, { ...base, avatar: avatarTouched ? sAvatar : undefined });
-      if (!ok) { setFormErr("That name is already on the roster."); return; }
+      try {
+        const ok = await onEditDriver(editingName, { ...base, avatar: avatarTouched ? sAvatar : undefined });
+        if (!ok) { setFormErr("That name is already on the roster."); return; }
+      } catch (error) {
+        setFormErr(error.message || "The profile could not be saved.");
+        return;
+      }
     } else {
       onSignDriver({ ...base, avatar: sAvatar });
     }

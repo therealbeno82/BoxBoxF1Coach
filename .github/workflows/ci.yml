@@ -35,6 +35,7 @@ jobs:
 
       # Pure modules under src/lib, via node --test. No framework.
       - run: npm test
+      - run: npm run test:storage
 
       # Asserts the T-Cam's three.js camera and its hand-written 2D projection are
       # the same camera to sub-pixel agreement. Pure arithmetic — no WebGL, no

@@ -14,7 +14,7 @@ use std::sync::mpsc::{Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use serde::Serialize;
 
 use super::effects::{
@@ -30,7 +30,7 @@ use super::rt;
 use super::slide_angle::{TyreMemory, BANDS, DRY_GRIP, PEAK_FRAC};
 use super::trace::FfbTrace;
 use super::wheel::{DeviceInfo, WheelOutput};
-use crate::telemetry::state::{mono_secs, now_ms, AppStats, FfbTelemetry, FFB_PAUSE_FREEZE_MS};
+use crate::telemetry::state::{mono_secs, now_ms, AppStats, FfbFrame, FfbTelemetry, FFB_PAUSE_FREEZE_MS};
 use crate::telemetry::SharedTelemetry;
 
 // Session-type helpers (from C++ `types.h`).
@@ -243,8 +243,84 @@ pub enum FfbCommand {
     RelearnSlideAngle,
 }
 
+// Renewals can't start a new test, even if an IPC message races a disconnect.
+// The output thread only reads one atomic snapshot and never waits on the UI.
+const TEST_TTL_MS: i64 = 300;
+
+struct ActiveTest {
+    id: u32,
+    rumble: bool,
+    until: i64,
+}
+
+#[derive(Default)]
+pub struct TestHold(ArcSwapOption<ActiveTest>);
+
+impl TestHold {
+    pub fn start(&self, id: u32, rumble: bool, now: i64) {
+        self.0.store(Some(Arc::new(ActiveTest { id, rumble, until: now + TEST_TTL_MS })));
+    }
+
+    pub fn renew(&self, id: u32, now: i64) -> bool {
+        let previous = self.0.rcu(|old| match old {
+            Some(t) if t.id == id && now < t.until =>
+                Some(Arc::new(ActiveTest { id, rumble: t.rumble, until: now + TEST_TTL_MS })),
+            _ => old.clone(),
+        });
+        previous.is_some_and(|t| t.id == id && now < t.until)
+    }
+
+    pub fn cancel(&self) {
+        if self.0.load().is_some() {
+            self.0.store(None);
+        }
+    }
+
+    fn active(&self, now: i64) -> Option<bool> {
+        self.0.load().as_ref().filter(|t| now < t.until).map(|t| t.rumble)
+    }
+}
+
+// General UDP activity says nothing about the age of the actual tyre forces.
+// Time the re-arm on received frames, so a single isolated frame can't arm it.
+struct MotionFeed {
+    predictor: TelemetryPredictor,
+    first: f64,
+    last: Option<f64>,
+}
+
+impl Default for MotionFeed {
+    fn default() -> Self {
+        Self { predictor: TelemetryPredictor::new(), first: 0.0, last: None }
+    }
+}
+
+impl MotionFeed {
+    fn fresh(&self, now: f64) -> bool {
+        self.last.is_some_and(|last| now - last <= FFB_PAUSE_FREEZE_MS as f64 / 1000.0)
+    }
+
+    fn push(&mut self, frame: &FfbFrame) -> f32 {
+        if !self.fresh(frame.arrival_s) {
+            self.predictor = TelemetryPredictor::new();
+            self.first = frame.arrival_s;
+        }
+        self.last = Some(frame.arrival_s);
+        self.predictor.push(frame)
+    }
+
+    fn ready(&self, now: f64) -> bool {
+        self.fresh(now) && self.last.is_some_and(|last| last - self.first >= FFB_REARM_MS as f64 / 1000.0)
+    }
+
+    fn at(&self, now: f64) -> FfbTelemetry {
+        if self.fresh(now) { self.predictor.at(now) } else { FfbTelemetry::default() }
+    }
+}
+
 /// Shared handle the app holds: push settings, read gauges/status, send commands.
 pub struct FfbHandle {
+    pub test: TestHold,
     pub settings: ArcSwap<FfbSettings>,
     pub gauges: ArcSwap<FfbGauges>,
     pub status: ArcSwap<FfbStatus>,
@@ -492,6 +568,16 @@ impl Engine {
         // rest of the process, hiding every real state afterwards.
         stats.ai_run_up_held.store(false, Ordering::Relaxed);
         stats.tt_holding.store(false, Ordering::Relaxed);
+    }
+
+    fn output(&mut self, s: &FfbTelemetry, c: &FfbSettings, stats: &AppStats,
+              now: i64, dt: f32, motion_ready: bool) -> FfbSignals {
+        if !motion_ready && c.test_force == 0.0 && c.test_rumble == 0.0 {
+            self.update_grip_ratio(dt);
+            self.release(stats, s);
+            return FfbSignals::default();
+        }
+        self.compute(s, c, stats, now, dt)
     }
 
     fn compute(
@@ -1043,7 +1129,9 @@ pub fn ffb_thread(
     let mut prev = Instant::now();
     // Records the game's ~60 Hz physics frames so the fixed-rate loop can render
     // continuously between them (see `TelemetryPredictor`).
-    let mut predictor = TelemetryPredictor::new();
+    let mut feed = MotionFeed::default();
+    let mut source = shared.ffb_frame.load().source;
+    let mut was_testing = false;
     let mut seen_seq = shared.ffb_frame.load().newest().seq;
     // `None` on anything that cannot provide a high-resolution timer; the wait
     // below then keeps the original condvar behaviour.
@@ -1081,11 +1169,13 @@ pub fn ffb_thread(
                     let _ = reply.send(wheel.devices());
                 }
                 FfbCommand::Open(idx, reply) => {
+                    handle.test.cancel();
                     let r = wheel.open_device(idx);
                     push_status(&handle, &wheel, wheel.last_error());
                     let _ = reply.send(r);
                 }
                 FfbCommand::Close => {
+                    handle.test.cancel();
                     wheel.release_device();
                     push_status(&handle, &wheel, String::new());
                 }
@@ -1133,13 +1223,17 @@ pub fn ffb_thread(
         // with no wheel open this loop ticks slower than the game sends, and the
         // tyre learner and the tyre log are meant to see every frame.
         let frames = shared.ffb_frame.load();
+        if source != frames.source {
+            source = frames.source;
+            feed = MotionFeed::default();
+        }
         for frame in frames.since(seen_seq) {
             seen_seq = frame.seq;
             // The tyre learner takes the raw frame, not a reconstruction: one
             // sample per physics step, weighted by how long that step was. A
             // paused game repeats one frame, which would teach it that one point
             // over and over.
-            let w = predictor.push(frame);
+            let w = feed.push(frame);
             if !stats.game_paused.load(Ordering::Relaxed) {
                 let used = engine.learner.observe(&frame.telem, w);
                 engine.note_front_limit(&settings, &frame.telem, stats);
@@ -1151,11 +1245,20 @@ pub fn ffb_thread(
         }
         drop(frames);
         let now_s = mono_secs(t0);
-        let telem: FfbTelemetry =
-            predictor.at(now_s);
-
-        let sig = if enabled && wheel.is_open() {
-            engine.compute(&telem, &settings, stats, now_ms(), dt)
+        let telem = feed.at(now_s);
+        let now = now_ms();
+        if !enabled || !wheel.is_open() || !wheel.is_healthy() {
+            handle.test.cancel();
+        }
+        let test = handle.test.active(now);
+        let sig = if enabled && wheel.is_open() && !(was_testing && test.is_none()) {
+            let mut effective = *settings;
+            match test {
+                Some(true) => effective.test_rumble = 0.5,
+                Some(false) => effective.test_force = 0.25,
+                None => {}
+            }
+            engine.output(&telem, &effective, stats, now, dt, feed.ready(now_s))
         } else {
             // Master off (or no device): release so the wheel goes limp. Grip
             // compensation still follows the tyres, so its gauge stays live.
@@ -1163,6 +1266,7 @@ pub fn ffb_thread(
             engine.release(stats, &telem);
             FfbSignals::default()
         };
+        was_testing = test.is_some();
         wheel.send(&sig);
         // Only while the wheel is being driven: a pause, a menu or the AI used to
         // fill the ring with zeros, so a trace exported after pausing held seconds
@@ -1188,7 +1292,7 @@ pub fn ffb_thread(
             let run_state: u8 = {
                 let now = now_ms();
                 let last_pkt = stats.last_udp_ms.load(Ordering::Relaxed);
-                let frozen = frames_frozen(stats, now);
+                let frozen = frames_frozen(stats, now) || !feed.ready(now_s);
                 if last_pkt == 0 {
                     0
                 } else if stats.game_paused.load(Ordering::Relaxed) {
@@ -1260,7 +1364,7 @@ pub fn ffb_thread(
                 tick_late_us: prev.tick_late_us,
                 tick_max_late_us: prev.tick_max_late_us,
                 frame_identifier: shared.ffb_frame.load().newest().frame_identifier,
-                game_clock: predictor.game_clock,
+                game_clock: feed.predictor.game_clock,
             };
             // Idle values repeat exactly — skip the store so the emitter's
             // pointer check sees "nothing new" and sends no IPC at all.
@@ -1318,7 +1422,9 @@ pub fn ffb_thread(
                 let last_pkt = stats.last_udp_ms.load(Ordering::Relaxed);
                 if last_pkt != 0 && now - last_pkt < TELE_LIVE_MS {
                     if tele_alive_ms == 0 || now - tele_alive_ms > TELE_COLD_MS {
-                        wheel.reacquire("the game started sending telemetry");
+                        if wheel.reacquire("the game started sending telemetry") {
+                            handle.test.cancel();
+                        }
                     }
                     tele_alive_ms = now;
                 }
@@ -1328,7 +1434,10 @@ pub fn ffb_thread(
             // `send`, because that update is what drives SDL's re-acquire and so
             // decides whether the probe's `Start` can land. 2 Hz is plenty: what
             // it catches happens while the game is booting, not on track.
-            let health_changed = wheel.poll_health();
+            let health_changed = wheel.poll_health(test.is_some());
+            if health_changed || !wheel.is_healthy() {
+                handle.test.cancel();
+            }
 
             // What the DEVICE says, logged only when it changes: the belief and
             // the driver's answer diverging is the whole bug, so print the
@@ -1453,6 +1562,94 @@ mod safety_tests {
     /// The time `settle(.., ticks)` ended at, for the tick that follows it.
     fn after(ticks: usize) -> i64 {
         NOW + ticks as i64 * 5
+    }
+
+    #[test]
+    fn a_bench_test_expires_and_cannot_be_renewed_after_a_stop() {
+        let hold = super::TestHold::default();
+        hold.start(1, false, NOW);
+        assert_eq!(hold.active(NOW), Some(false));
+        assert!(hold.renew(1, NOW + 100));
+        assert_eq!(hold.active(NOW + 320), Some(false));
+        assert_eq!(hold.active(NOW + 401), None);
+        assert!(!hold.renew(1, NOW + 410));
+        hold.start(2, true, NOW + 500);
+        assert_eq!(hold.active(NOW + 501), Some(true));
+        hold.cancel();
+        assert!(!hold.renew(2, NOW + 510));
+        assert_eq!(hold.active(NOW + 515), None);
+        let c: FfbSettings = serde_json::from_str(r#"{"testForce":1,"testRumble":1}"#).unwrap();
+        assert_eq!((c.test_force, c.test_rumble), (0.0, 0.0));
+    }
+
+    #[test]
+    fn motion_loss_releases_even_while_other_packets_advance() {
+        let mut feed = super::MotionFeed::default();
+        let stats = driving();
+        let mut engine = Engine::new();
+        let cfg = FfbSettings::default();
+        for i in 0..100 {
+            let arrival_s = 1.0 + i as f64 * 0.016;
+            feed.push(&crate::telemetry::state::FfbFrame { arrival_s, telem: cornering(), ..Default::default() });
+            stats.last_frame_advance_ms.store(NOW, Ordering::Relaxed);
+            engine.output(&feed.at(arrival_s), &cfg, &stats, NOW, DT, feed.ready(arrival_s));
+        }
+        assert!(!engine.released);
+        assert!(feed.ready(2.65)); // tolerate short jitter
+        let out = engine.output(&feed.at(3.0), &cfg, &stats, NOW, DT, feed.ready(3.0));
+        assert_eq!((out.torque, out.friction, out.rumble), (0.0, 0.0, 0.0));
+        assert!(engine.released);
+        feed.push(&crate::telemetry::state::FfbFrame { arrival_s: 3.1, ..Default::default() });
+        assert!(!feed.ready(3.1));
+        assert_eq!(feed.at(3.1).front_lat_force, 0.0);
+        for i in 1..=12 {
+            feed.push(&crate::telemetry::state::FfbFrame { arrival_s: 3.1 + i as f64 * 0.016, ..Default::default() });
+        }
+        assert!(feed.ready(3.3));
+    }
+
+    #[test]
+    fn healthy_demo_matches_direct_predictor_and_compute_after_arming() {
+        use crate::telemetry::{demo::Replay, state::Latest, SharedTelemetry};
+        let shared = SharedTelemetry::new(20777);
+        let mut replay = Replay::default();
+        let mut latest = Latest::default();
+        let mut feed = super::MotionFeed::default();
+        let mut baseline = super::TelemetryPredictor::new();
+        let mut old = Engine::new();
+        let mut new = Engine::new();
+        let cfg = FfbSettings::default();
+        let (a, b) = (driving(), driving());
+        // Replay four minutes of 60 Hz frames on the 200 Hz output clock.
+        let mut frame_no = 0;
+        for tick in 0..48_000 {
+            let seconds = tick as f64 / 200.0;
+            if frame_no * 200 <= tick * 60 {
+                assert!(replay.tick(&mut latest, &shared, 1.0 / 60.0));
+                let mut frame = *shared.ffb_frame.load().newest();
+                frame.arrival_s = frame_no as f64 / 60.0;
+                frame_no += 1;
+                baseline.push(&frame);
+                feed.push(&frame);
+            }
+            let now = NOW + tick as i64 * 5;
+            a.last_frame_advance_ms.store(now, Ordering::Relaxed);
+            b.last_frame_advance_ms.store(now, Ordering::Relaxed);
+            if !feed.ready(seconds) {
+                assert!(tick < 40);
+                old.release(&a, &baseline.at(seconds));
+                new.output(&feed.at(seconds), &cfg, &b, now, DT, false);
+                continue;
+            }
+            let x = old.compute(&baseline.at(seconds), &cfg, &a, now, DT);
+            let y = new.output(&feed.at(seconds), &cfg, &b, now, DT, true);
+            assert_eq!(
+                [x.torque, x.friction, x.rumble, x.rumble_hz, x.damper_sat, x.coulomb].map(f32::to_bits),
+                [y.torque, y.friction, y.rumble, y.rumble_hz, y.damper_sat, y.coulomb].map(f32::to_bits),
+                "tick {tick}"
+            );
+        }
+        assert!(!new.released);
     }
 
     #[test]

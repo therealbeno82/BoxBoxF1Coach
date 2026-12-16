@@ -60,7 +60,8 @@ pub fn parse_motion(payload: &[u8], h: &Header, l: &mut Latest) -> Option<()> {
 // slipRatio@64 slipAngle@80 latForce@96 lonForce@112; then scalars — localVelX@132,
 // localVelZ@140; and wheelVertForce@172.
 pub fn parse_motion_ex(payload: &[u8], l: &mut Latest) -> Option<()> {
-    let f = |o: usize| f32_at(payload, o);
+    // A non-finite reading cannot count as fresh wheel physics.
+    let f = |o: usize| f32_at(payload, o).filter(|v| v.is_finite());
     let slip_angle = |w: usize| f(80 + w * 4);
     let slip_ratio = |w: usize| f(64 + w * 4);
     let lat_force = |w: usize| f(96 + w * 4);
@@ -670,6 +671,17 @@ mod tests {
         assert!(parse_car_status(&p, &h, &mut l).is_some());
         assert!((l.fuel_in_tank - 42.5).abs() < 1e-6);
         assert!((l.fuel_remaining_laps + 0.7).abs() < 1e-6);
+    }
+
+    #[test]
+    fn invalid_motion_does_not_refresh_or_partially_replace_physics() {
+        let mut p = vec![0u8; 200];
+        let mut l = Latest { front_lat_force: 1200.0, ..Latest::default() };
+        for value in [f32::NAN, f32::INFINITY] {
+            put_f32(&mut p, 140, value);
+            assert!(parse_motion_ex(&p, &mut l).is_none());
+            assert_eq!(l.front_lat_force, 1200.0);
+        }
     }
 
     #[test]

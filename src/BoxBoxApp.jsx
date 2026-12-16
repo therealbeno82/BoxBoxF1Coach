@@ -26,9 +26,11 @@ import { DEBRIEF_SCHEMA, validateTip, repairTip, cleanSummary } from "./lib/coac
 import { collectAllowedNumbers, enforceGrounding } from "./lib/coach/guardrails.js";
 import { createProvider } from "./lib/coach/provider.js";
 import { PARAMS, ERS_MODES, DEFAULT_OPENROUTER_MODEL } from "./lib/coach/config.js";
-import { formatLapTime, sessionTypeName, speakable, clamp, MINI_SECTORS, MINI_PER_SECTOR } from "./lib/format.js";
-import { isRankable, isDemoLap, visibleSessionLaps, lapRunKey } from "./lib/driverStats.js";
-import { sanitizeTraceSamples } from "./lib/traceSamples.js";
+import { formatLapTime, sessionTypeName, speakable, clamp } from "./lib/format.js";
+import { isRankable, isDemoLap, visibleSessionLaps } from "./lib/driverStats.js";
+import { parseTrace } from "./lib/imports.js";
+import { useLapRecorder } from "./hooks/useLapRecorder.js";
+import LapSaveNotice from "./components/LapSaveNotice.jsx";
 import { fetchTrace, submitLap } from "./lib/leaderboard/api.js";
 import { traceToReference } from "./lib/leaderboard/payload.js";
 import { eligibility } from "./lib/leaderboard/eligibility.js";
@@ -601,540 +603,10 @@ function useLLM(llmConfig) {
   return { askLap, lastAdvice, asking };
 }
 
-// ─── LAP RECORDER ─────────────────────────────────────────────────────────────
-// Records the active telemetry stream into the in-progress lap and freezes a lap
-// when lapPct wraps (end of lap → start of next). Frozen laps are normalised to
-// the reference-trace sample shape, kept in memory for the live Compare overlay,
-// AND persisted to IndexedDB under the active driver (lapStore) so their history +
-// dashboard stats survive restarts. Distance-binning (~10 m) keeps a ~90 s / 30 Hz
-// lap to a few hundred samples. The user can still export a lap to a file too.
-
 // One shared empty array for "this lap has no such channel". A fresh `|| []` in a
 // render path is a new identity every time, which silently defeats any memo or
 // prop comparison downstream of it.
 const EMPTY_ARR = Object.freeze([]);
-
-// Cumulative lap-time stamped at each mini-sector boundary: index k = the running
-// lap time when the car entered mini-sector k. Slot 0 is the start line (time 0);
-// slot MINI_SECTORS is closed at the finish line. mini-sector k's duration is the
-// gap between consecutive stamps. Reset at every lap start / driver change.
-const freshMiniBound = () => { const a = new Array(MINI_SECTORS + 1).fill(null); a[0] = 0; return a; };
-
-// Average of a 4-wheel array (tyre temps); NaN when absent (old bridge / no data).
-const avg4 = (a) => (Array.isArray(a) && a.length === 4) ? (a[0] + a[1] + a[2] + a[3]) / 4 : NaN;
-
-// Map a lap fraction to a mini-sector index using the GAME's real sector boundaries
-// (S2/S3 start fractions from the UDP Session packet). Each of the 3 sectors is split
-// into MINI_PER_SECTOR equal-distance slices — so a card's slices sum to the game's
-// own sector time. Falls back to equal thirds before the boundaries arrive / if bad.
-const miniIndexFor = (lapPct, s2, s3) => {
-  if (!(s2 > 0 && s2 < s3 && s3 < 1)) { s2 = 1 / 3; s3 = 2 / 3; }
-  let sector, lo, hi;
-  if (lapPct < s2)      { sector = 0; lo = 0;  hi = s2; }
-  else if (lapPct < s3) { sector = 1; lo = s2; hi = s3; }
-  else                  { sector = 2; lo = s3; hi = 1;  }
-  const span = hi - lo > 1e-6 ? hi - lo : 1;
-  const sub = Math.min(MINI_PER_SECTOR - 1, Math.max(0, Math.floor(((lapPct - lo) / span) * MINI_PER_SECTOR)));
-  return sector * MINI_PER_SECTOR + sub;
-};
-
-// The run-key fields as a frozen lap's meta records them — same fallbacks as the
-// lap `meta` built below, so a live key and a stored lap's key always agree.
-const runMeta = (m) => ({
-  sessionId: m.sessionId || null,
-  sessionType: m.sessionType || null,
-  track: m.trackName || "Live",
-});
-
-// Reads the live snapshot straight off the telemetry store rather than taking it
-// as an argument. Recording IS per-tick work, but it produces no render output
-// beyond the bin-version bump below, so it has no business re-rendering the hub
-// that hosts it thirty times a second — see lib/telemetryStore.js.
-function useLapRecorder(trackName, driver, sessionId, sessionType, demoMode = false, trackId = -1, trackSlug = null) {
-  const [storedLaps, setStoredLaps] = useState([]);
-  // Read by the lap freeze on the telemetry edge, which no dep array can reach.
-  const storedLapsRef = useRef(storedLaps);
-  storedLapsRef.current = storedLaps;
-  // Bumped whenever the SET of recorded bins changes (a new 10 m bin, or a wipe at
-  // a lap/driver boundary) — never when the bin the car is already inside is
-  // overwritten. This is what currentLap keys on instead of the telemetry tick.
-  const [binVersion, setBinVersion] = useState(0);
-  const bufRef    = useRef({ bins: new Map(), lastPct: null, lastLapTime: 0, lastLapNum: -1, lastDriverStatus: -1, lastS1: 0, lastS2: 0, lastSetup: null, lastTyre: null, fuelStart: null, lastFuel: null, lastFuelDelta: null, tainted: false, invalidated: false, miniBound: freshMiniBound(), miniIdx: 0, lapLenEst: 0 });
-  const lapNumRef = useRef(0);
-  // The run (session + session type + track — see lapRunKey) the lap counter is
-  // currently scoped to. Lap numbering restarts at 1 whenever that changes: a fresh
-  // connection, a manual "Reset Session Laps", an auto track change, or the game
-  // moving from one session type to the next (Qualifying → Race). So the readout
-  // never shows a running career total like "Lap 24" on the first lap of a session,
-  // and a race's laps count from 1 even when qualifying laps sit above them in the
-  // same panel.
-  const lapNumSessionRef = useRef(null);
-  // Latest lap-tagging inputs, read inside the per-tick effect without making them
-  // dependencies (it already re-runs every telemetry tick). meta.driver names the
-  // owner a frozen lap is saved under; sessionId/sessionType tag the drive + mode;
-  // demoMode marks laps the core REPLAYED rather than the driver drove, so they
-  // can be kept off every board (see isDemoLap in lib/driverStats.js).
-  // trackId/trackSlug pin the circuit by IDENTITY rather than by display name.
-  // The name alone has always been enough to resolve a circuit (getTrackByName
-  // round-trips it), but a stable id means a hand-edited or renamed track tag
-  // can't masquerade as a calendar circuit on the online boards.
-  const metaRef = useRef({ driver, sessionId, sessionType, trackName, demoMode, trackId, trackSlug });
-  metaRef.current = { driver, sessionId, sessionType, trackName, demoMode, trackId, trackSlug };
-
-  // Load the active driver's persisted laps when the driver changes, continuing lap
-  // numbering from where they left off WITHIN the current session (so a mid-session
-  // driver swap doesn't restart at 1 and collide with that session's earlier laps).
-  // Any half-recorded lap from the previous driver is dropped so it can't be saved
-  // under the new one.
-  useEffect(() => {
-    let cancelled = false;
-    const buf = bufRef.current;
-    buf.bins.clear(); setBinVersion(v => v + 1); buf.lastPct = null; buf.lastLapNum = -1; buf.lastDriverStatus = -1; buf.lastS1 = 0; buf.lastS2 = 0; buf.tainted = false; buf.invalidated = false;
-    buf.fuelStart = null; buf.lastFuel = null; buf.lastFuelDelta = null;
-    // These survive a swap too: a lap frozen right after the switch could
-    // otherwise inherit the previous driver's fallback lap time / tyre tag.
-    buf.lastLapTime = 0; buf.lastSetup = null; buf.lastTyre = null;
-    buf.aids = null; buf.fbStart = null; buf.penStart = null;
-    buf.lapLenEst = 0; buf.lapLenTrack = null;
-    buf.miniBound = freshMiniBound(); buf.miniIdx = 0;
-    if (!driver) { setStoredLaps([]); lapNumRef.current = 0; lapNumSessionRef.current = null; return; }
-    lapStore.getLaps(driver).then(laps => {
-      if (cancelled) return;
-      setStoredLaps(laps);
-      const m = metaRef.current;
-      const run = lapRunKey(runMeta(m));
-      lapNumSessionRef.current = run;
-      lapNumRef.current = laps.reduce(
-        (acc, l) => (lapRunKey(l.meta) === run ? Math.max(acc, l.lapNumber || 0) : acc), 0);
-    });
-    return () => { cancelled = true; };
-  }, [driver]);
-
-  // Installed once per trackName, and run on the telemetry EDGE rather than on a
-  // render. The body is unchanged: the only difference is where the snapshot comes
-  // from. Everything else it reads was already behind a ref (metaRef, bufRef)
-  // precisely because this used to re-run on every tick regardless.
-  useEffect(() => subscribeTelemetry(() => {
-    const { lapDistance, lapPct, lapNumber, throttle, brake, steer, speed, gear, ersMode, ersDeploy, lapTime,
-            sector1Time, sector2Time, lastLapTime, driverStatus, pitStatus, lapInvalid,
-            setup, tyreVisual, tyreActual, tyreAge, tyreWear, fuelInTank, fuelRemainingLaps,
-            weather, trackTemp, airTemp,
-            worldX, worldY, worldZ,
-            sector2Pct, sector3Pct, overtakeActive, activeAeroMode, trackLength,
-            tcAssist, absAssist, steeringAssist, brakingAssist, gearboxAssist, racingLineAssist,
-            flashbacks, penalties,
-            tyreSurfaceTemps, tyreInnerTemps, frontLimit } = getTelemetry();
-    if (typeof lapPct !== "number" || !isFinite(lapPct)) return;
-    const buf = bufRef.current;
-
-    // Lap completion: lapPct wrapped from the end of a lap back to the start.
-    if (buf.lastPct != null && buf.lastPct > 0.85 && lapPct < 0.15) {
-      const samples = [...buf.bins.values()].sort((a, b) => a.dist - b.dist);
-      // Prefer the game's official just-completed lap time; an out-lap from the pit
-      // box reports 0 here (no full lap was timed), which is our cue to drop it.
-      const total = (typeof lastLapTime === "number" && lastLapTime > 0)
-        ? lastLapTime : (buf.lastLapTime || 0);
-      // A "ghost" crossing isn't a real timed lap: the car was on an out-lap / in-lap
-      // / in the pits / the lap was flagged invalid (buf.tainted). When the telemetry
-      // supplies driver/pit status (driverStatus is a number) taint already catches
-      // all of those, so we trust it alone. Only an OLDER data source that omits those
-      // signals falls back to the game's lastLapTime==0 (an out-lap from the pit box
-      // reports no completed time). That fallback must NOT run when we have status
-      // signals: lastLapTime is also 0 on the FIRST genuine flying lap (no prior lap
-      // → the field hasn't populated at the line), which would wrongly drop it — the
-      // exact bug seen entering Qualifying straight onto a flying lap. total still
-      // falls back to buf.lastLapTime below, so the first lap keeps a valid time.
-      const hasStatusSignals = typeof driverStatus === "number";
-      // Race-start phantom lap: when the car starts BEHIND the S/F line (a standing
-      // start, most pronounced at the back of the grid) the game reports lap distance
-      // near the end of the lap, so the very first crossing of the line as the race
-      // begins looks exactly like a lap "wrap" — but the buffer only spans the short
-      // grid-to-line crawl, not a full lap, and its time is a couple of seconds. Left
-      // alone it records a ~2 s "Lap 1" that corrupts PBs / best laps. Two independent
-      // sanity checks catch it (and any flashback/reset teleport that fakes a wrap):
-      //   • the samples cover only a sliver of the lap — a genuine lap starts near the
-      //     line (dist ≈ 0) and spans most of the track, this one starts ~90% around;
-      //   • the time is far below any real F1 lap (shortest circuits are still ~60 s+).
-      // Neither rejects a legitimate lap: the buffer is wiped at each true lap start, so
-      // a real lap's earliest sample sits near dist 0 and its time is tens of seconds.
-      const minDist = samples.length ? samples[0].dist : 0;
-      const maxDist = samples.length ? samples[samples.length - 1].dist : 0;
-      const coveredLap = maxDist > 0 && (maxDist - minDist) >= 0.5 * maxDist;
-      const tooShort = !(total >= 30); // s — no real F1 lap is this quick
-      const ghost = buf.tainted || !coveredLap || tooShort ||
-        (!hasStatusSignals && typeof lastLapTime === "number" && !(lastLapTime > 0));
-      if (samples.length > 5 && !ghost) {
-        const m = metaRef.current;
-        // Lap numbers are scoped to the current RUN: when the drive's session or its
-        // session type changes, restart the count at 1 (see lapNumSessionRef) so the
-        // first lap of a fresh session reads "Lap 1", not a continuation of the
-        // driver's career total or of the qualifying laps above it.
-        //
-        // On a run change the count CONTINUES from the laps already stored under
-        // that run rather than restarting blindly at 0. The driver-load seed
-        // above runs before the session id and track are known (its run key is
-        // "∅::?::Live"), so the first freeze always lands here — and the game's
-        // session UID survives an app restart, so relaunching mid-session used
-        // to stamp the next lap "Lap 1" while the readout said "Lap 6", leaving
-        // two Lap 1s in one run. A genuinely new run has no stored laps and
-        // starts at 1 exactly as before.
-        const run = lapRunKey(runMeta(m));
-        if (lapNumSessionRef.current !== run) {
-          lapNumSessionRef.current = run;
-          lapNumRef.current = storedLapsRef.current.reduce(
-            (acc, l) => (lapRunKey(l.meta) === run ? Math.max(acc, l.lapNumber || 0) : acc), 0);
-        }
-        lapNumRef.current += 1;
-        // S1/S2 are the game's native splits captured just before the line; S3 is
-        // the remainder of the total lap time. Null the trio if we never saw splits.
-        const s1 = buf.lastS1, s2 = buf.lastS2;
-        const sectorTimes = (s1 > 0 && s2 > 0)
-          ? [s1, s2, Math.max(0, total - s1 - s2)] : null;
-        // Close the final mini-sector at the line and freeze the lap's mini splits
-        // (durations between boundary stamps). Null the lot if any slice is missing —
-        // a coarse/partial lap shouldn't feed bogus times into the per-mini PBs.
-        buf.miniBound[MINI_SECTORS] = total;
-        let miniSectors = [];
-        for (let k = 0; k < MINI_SECTORS; k++) {
-          const a = buf.miniBound[k], c = buf.miniBound[k + 1];
-          const d = (a != null && c != null) ? c - a : null;
-          if (typeof d !== "number" || !(d > 0)) { miniSectors = null; break; }
-          miniSectors.push(d);
-        }
-        // Sector boundary distances (metres) from the game's S2/S3 start fractions,
-        // scaled by this lap's own length (last bin ≤10 m short — negligible). Same
-        // shape as imported traces' meta.sectors, so the Telemetry tab's sector
-        // lines + zoom get real boundaries for live-recorded laps too.
-        const recLapLen = samples.length ? samples[samples.length - 1].dist : 0;
-        const sectors = (recLapLen > 0 && sector2Pct > 0 && sector3Pct > sector2Pct && sector3Pct < 1)
-          ? [sector2Pct * recLapLen, sector3Pct * recLapLen] : null;
-        // True circuit length: the distance÷fraction estimate above when we got one,
-        // else the last sample rounded up to the next bin. Stored on the lap so the
-        // online validator can correct the head/tail of a reconstructed lap time
-        // instead of guessing at it.
-        const trackLengthM = buf.lapLenEst > 0
-          ? Math.round(buf.lapLenEst)
-          : (recLapLen > 0 ? Math.ceil(recLapLen / 10) * 10 : 0);
-        // Fuel burned across the lap: the tank at the lap's start less the last reading
-        // before the line. Dropped unless the start reading really is from the start of
-        // this lap AND the tank went DOWN by a lap-sized amount — a mid-lap join, a
-        // flashback, a session reset or a refuel (other categories) all move the level
-        // in ways that would print a nonsense figure. The MFD delta is kept
-        // independently: it's a single reading at the flag, not a diff.
-        const burned = (buf.fuelStart != null && buf.fuelStart.pct < 0.15 && buf.lastFuel != null)
-          ? buf.fuelStart.kg - buf.lastFuel : null;
-        const fuelUsed = (burned != null && burned > 0 && burned < 20) ? Math.round(burned * 100) / 100 : null;
-        const fuelDelta = (typeof buf.lastFuelDelta === "number") ? Math.round(buf.lastFuelDelta * 100) / 100 : null;
-        const lap = {
-          id: `lap-${crypto.randomUUID()}`, // UUID, not Date.now(): two laps closed in the same ms would collide
-
-          lapNumber: lapNumRef.current,
-          recordedAt: Date.now(),
-          lapTime: total,
-          invalid: buf.invalidated,     // true → track-limits/corner-cut deleted lap; shown but excluded from bests
-          sectorTimes,
-          miniSectors,                  // 18 live mini-sector splits → per-mini PBs (LiveScreen)
-          // "demo" → replayed by Demo Mode, not driven. Kept out of every board
-          // and out of the coach's comparison pool (isDemoLap, lib/driverStats.js).
-          source: m.demoMode ? "demo" : "live",
-          meta: {
-            driver: m.driver || "You",
-            track: m.trackName || "Live",
-            sessionType: m.sessionType || null, // coarse game mode: Time Trial / Qualifying / …
-            sessionId: m.sessionId || null,     // the drive this lap belongs to
-            // Circuit identity + true length. Older laps carry neither and resolve
-            // from the display name instead (see trackSlugForLap) — these just make
-            // the answer exact rather than inferred, and give the online leaderboard
-            // validator a real lap length to reconstruct against.
-            ...(typeof m.trackId === "number" && m.trackId >= 0 ? { trackId: m.trackId } : {}),
-            ...(m.trackSlug ? { trackSlug: m.trackSlug } : {}),
-            ...(trackLengthM > 0 ? { trackLengthM } : {}),
-            // Conditions the lap was run in → the Live lap log's per-session header.
-            ...(typeof weather === "number" ? { weather } : {}),
-            ...(typeof trackTemp === "number" && trackTemp > 0 ? { trackTemp } : {}),
-            ...(typeof airTemp === "number" && airTemp > 0 ? { airTemp } : {}),
-            ...(sectors ? { sectors } : {}),    // S2/S3 start distances (m) for sector lines/zoom
-          },
-          setup: buf.lastSetup || null, // the garage setup active while this lap was driven
-          tyre: buf.lastTyre || null,   // compound worn on this lap → dry/wet PB split (lib/tyres.js)
-          // kg burned on this lap + laps of fuel in hand at the flag (lib/fuel.js).
-          fuel: (fuelUsed != null || fuelDelta != null) ? { used: fuelUsed, delta: fuelDelta } : null,
-          // Driver aids in use (the most-assisted value seen across the lap) and
-          // the Event packet's count of flashbacks / penalties DURING the lap —
-          // the game's own word on both, where the leaderboard validator could
-          // only infer a flashback from holes in the trace.
-          ...(buf.aids ? { assists: buf.aids } : {}),
-          flashbacks: Math.max(0, (flashbacks ?? 0) - (buf.fbStart ?? flashbacks ?? 0)),
-          penalties: Math.max(0, (penalties ?? 0) - (buf.penStart ?? penalties ?? 0)),
-          samples,
-        };
-        setStoredLaps(prev => [...prev, lap]); // persisted history is uncapped per driver
-        lapStore.putLap(lap);                  // fire-and-forget; no-op if no driver
-      }
-      buf.bins.clear();
-      setBinVersion(v => v + 1);
-      buf.lastS1 = 0; buf.lastS2 = 0; buf.tainted = false; buf.invalidated = false;
-      buf.fuelStart = null; // re-armed at this tick's fuel capture = the new lap's start level
-      buf.miniBound = freshMiniBound(); buf.miniIdx = 0;
-      buf.aids = null; buf.fbStart = null; buf.penStart = null; // re-armed below, for the new lap
-    }
-
-    // A new clean lap began with no pct-wrap this tick — the car crossed the line
-    // straight onto a fresh lap without a preceding full out-lap (e.g. garage → flying
-    // lap on a new Qualifying session). Clear the in-progress buffer + sticky taint so
-    // the new lap records clean; without this the garage/pit taint would leak into the
-    // first flying lap and drop it.
-    //
-    // Two triggers, both keyed to the true lap-start boundary:
-    //   • lapNumber advanced (needs a prior lap: lastLapNum >= 0), OR
-    //   • driverStatus rose into a clean driving state (flying lap 1 / on track 4) from
-    //     a dirty one (garage 0 / in-lap 2 / out-lap 3, or the -1 seed), AND the car is
-    //     near the lap start. The lap-start gate matters: a dirty→clean edge can also
-    //     land mid-lap (e.g. a pit entry armed then cancelled flips in-lap → flying),
-    //     and wiping the buffer + taint there would record a pit-excursion lap as a
-    //     clean partial lap. At a true S/F-line start it needs NO prior lap, so it
-    //     fixes the FIRST flying lap of a session — the lapNumber-advance heuristic
-    //     alone missed it because the garage→flying teleport can skip the increment
-    //     we'd need to see. On this tick driverStatus is already clean, so the
-    //     taint-set block below won't re-taint it.
-    // No-op when lapNumber is absent/static (idle EMPTY_TEL, replays) or on a normal
-    // completion (the wrap block above already saved + reset that boundary).
-    // Driver aids + flashback/penalty baselines for the lap in progress. The aids
-    // keep the MOST-assisted value seen (every scale here rises with assistance),
-    // so a lap that switched traction control off halfway still reads as assisted.
-    // The tallies are cumulative in the core; the lap's own count is the rise
-    // from its first tick.
-    {
-      const now = { tc: tcAssist, abs: absAssist, steering: steeringAssist, braking: brakingAssist,
-        gearbox: gearboxAssist, racingLine: racingLineAssist };
-      if (Object.values(now).some((v) => typeof v === "number")) {
-        if (!buf.aids) buf.aids = {};
-        for (const k in now) {
-          const v = now[k];
-          if (typeof v === "number" && !(v <= (buf.aids[k] ?? -1))) buf.aids[k] = v;
-        }
-      }
-      if (buf.fbStart == null && typeof flashbacks === "number") buf.fbStart = flashbacks;
-      if (buf.penStart == null && typeof penalties === "number") buf.penStart = penalties;
-    }
-
-    const wrapped = buf.lastPct != null && buf.lastPct > 0.85 && lapPct < 0.15;
-    const cleanNow = driverStatus === 1 || driverStatus === 4; // flying lap / on track
-    const wasDirty = buf.lastDriverStatus === 0 || buf.lastDriverStatus === 2 ||
-                     buf.lastDriverStatus === 3 || buf.lastDriverStatus === -1;
-    const enteredCleanLap = cleanNow && wasDirty && lapPct < 0.15;
-    if (typeof lapNumber === "number") {
-      if (!wrapped &&
-          ((lapNumber > buf.lastLapNum && buf.lastLapNum >= 0) || enteredCleanLap)) {
-        buf.bins.clear();
-        setBinVersion(v => v + 1);
-        buf.lastS1 = 0; buf.lastS2 = 0; buf.tainted = false; buf.invalidated = false;
-        buf.aids = null; buf.fbStart = null; buf.penStart = null;
-        buf.fuelStart = null;
-        buf.miniBound = freshMiniBound(); buf.miniIdx = 0;
-      }
-      buf.lastLapNum = lapNumber;
-    }
-    if (typeof driverStatus === "number") buf.lastDriverStatus = driverStatus;
-
-    // Taint the in-progress lap the moment the game tells us it isn't a real timed
-    // lap — out-lap (3) / in-lap (2) / in garage (0) or any pit-lane activity. These
-    // are dropped entirely. Sticky for the whole lap; cleared when the lap freezes.
-    if (driverStatus === 0 || driverStatus === 2 || driverStatus === 3 ||
-        (typeof pitStatus === "number" && pitStatus !== 0)) {
-      buf.tainted = true;
-    }
-    // A game-invalidated flying lap (track limits / corner cut) is still fully timed —
-    // keep it, but flag it so the UI can label it and the bests can exclude it. Sticky
-    // for the whole lap; cleared alongside taint when the lap freezes.
-    if (lapInvalid) buf.invalidated = true;
-
-    buf.lastPct = lapPct;
-    if (typeof lapTime === "number" && lapTime > 0) buf.lastLapTime = lapTime;
-    // Stamp the running lap time as the car crosses each mini-sector boundary. The
-    // index comes from the game's real sector boundaries (S2/S3 start fractions), each
-    // sector split into MINI_PER_SECTOR equal slices. Stamp every boundary newly
-    // passed this tick (≥2 only on a coarse stream).
-    if (typeof lapTime === "number" && lapTime > 0) {
-      const cur = miniIndexFor(lapPct, sector2Pct, sector3Pct);
-      for (let k = buf.miniIdx + 1; k <= cur; k++) {
-        if (buf.miniBound[k] == null) buf.miniBound[k] = lapTime;
-      }
-      if (cur > buf.miniIdx) buf.miniIdx = cur;
-    }
-    if (typeof sector1Time === "number" && sector1Time > 0) buf.lastS1 = sector1Time;
-    if (typeof sector2Time === "number" && sector2Time > 0) buf.lastS2 = sector2Time;
-    if (setup) buf.lastSetup = setup;
-    // Tyre compound worn during the lap — captured live so the frozen lap records
-    // the rubber it was actually set on (a wet/inter lap stays out of the dry PB).
-    // Wear rides along on the same tag: it's the wear at the END of the lap (the
-    // last tick before the line), which is what a stint review wants to read.
-    if (typeof tyreVisual === "number" && tyreVisual >= 0) {
-      const wear = (Array.isArray(tyreWear) && tyreWear.length === 4 && tyreWear.some(v => v > 0))
-        ? tyreWear.map(v => Math.round(v * 10) / 10) : (buf.lastTyre?.wear ?? null);
-      buf.lastTyre = { visual: tyreVisual, actual: tyreActual ?? -1, age: tyreAge ?? 0, ...(wear ? { wear } : {}) };
-    }
-    // Fuel. The tank level is a running total, so what a LAP burned is the level at
-    // its first sample less the level at its last — fuelStart is cleared at every lap
-    // boundary and re-armed here on the first tick of the new lap. Its lap fraction is
-    // kept too: connecting (or switching to demo mode) mid-lap arms it halfway round,
-    // and half a lap's burn reported as a lap's is worse than no figure at all.
-    // The delta rides along as the game's own MFD figure (laps in hand vs what's left
-    // to run), read at the flag like the tyre wear above.
-    if (typeof fuelInTank === "number" && isFinite(fuelInTank) && fuelInTank > 0) {
-      if (buf.fuelStart == null) buf.fuelStart = { kg: fuelInTank, pct: lapPct };
-      buf.lastFuel = fuelInTank;
-    }
-    if (typeof fuelRemainingLaps === "number" && isFinite(fuelRemainingLaps)) {
-      buf.lastFuelDelta = fuelRemainingLaps;
-    }
-    // The circuit's true length, stamped on each lap (the last sample is up to
-    // 10 m short of the line, which matters when the online validator rebuilds a
-    // lap time from the trace). The snapshot carries the game's own value
-    // (`trackLength`, from the Session packet), so that is taken as-is. Only a
-    // snapshot without it falls back to estimating distance ÷ lap fraction,
-    // sampled in the back half of a lap where a small pct can't blow it up, and
-    // accumulated across laps. Scoped to one circuit either way, so a value is
-    // dropped the moment the track changes rather than stamped onto the next.
-    if (buf.lapLenTrack !== trackName) { buf.lapLenTrack = trackName; buf.lapLenEst = 0; }
-    if (trackLength > 0) buf.lapLenEst = trackLength;
-    else if (typeof lapDistance === "number" && isFinite(lapDistance) && lapPct > 0.5) {
-      const est = lapDistance / lapPct;
-      if (isFinite(est) && est > buf.lapLenEst) buf.lapLenEst = est;
-    }
-    if (typeof lapDistance === "number" && isFinite(lapDistance)) {
-      // x/z (world position) let a lap draw its OWN track-map outline on the Compare
-      // screen; absent for laps recorded before motion data arrived → map falls back
-      // to the shared session outline. Keys match buildTrackMapGeometry's expectation.
-      const bin = { dist: lapDistance, throttle, brake, steer, speed, gear, ersMode, ersSpent: ersDeploy,
-        boost: overtakeActive ? 1 : 0, aeroMode: activeAeroMode ?? 0 }; // 2026: boost deploy + active-aero wing mode per sample
-      // The game's own lap clock at this sample. Costs one number a bin and removes
-      // an entire class of error downstream: without it the Driving Lines view has to
-      // RECONSTRUCT when the car was where, by integrating Δdistance ÷ speed across
-      // 10 m bins. That integral runs ~1.9% long and — the part that shows — carries
-      // roughly 10 ms of local noise, which is what makes the pace-sync ghost surge:
-      // at Spa's 66 m/s, 10 ms is two thirds of a metre of phantom movement. Recorded
-      // time has none of it. Laps without the field keep the derived curve, so this
-      // only improves laps from here on (see buildLines in DrivingLinesView).
-      if (typeof lapTime === "number" && isFinite(lapTime) && lapTime > 0) bin.t = lapTime;
-      // Averaged tyre temps (°C) — surface + carcass worms on the Telemetry tab.
-      // >0 guards both a missing field (NaN) and the all-zeros no-data case.
-      const tSurf = avg4(tyreSurfaceTemps), tCarc = avg4(tyreInnerTemps);
-      if (tSurf > 0) bin.tyreSurf = Math.round(tSurf);
-      if (tCarc > 0) bin.tyreCarc = Math.round(tCarc);
-      if (typeof worldX === "number" && typeof worldZ === "number" && isFinite(worldX) && isFinite(worldZ)) {
-        bin.x = worldX; bin.z = worldZ;
-        // Elevation, draped onto the track model for the T-cam (trackGeometry's
-        // drapeElevation). Separately guarded because x/z come from the Motion
-        // packet's position and y is the only one a lap can do without — a lap
-        // recorded before this existed simply renders flat.
-        if (typeof worldY === "number" && isFinite(worldY)) bin.y = worldY;
-      }
-      const binKey = Math.round(lapDistance / 10);
-      // Front limit (front slip angle ÷ the angle at peak grip; 1 = at the limit),
-      // the core's live read of the learned tyre curve. Kept as the bin's MAX, not
-      // its last tick: the car sits in a 10 m bin for several ticks and the moment
-      // the fronts went furthest past their grip is the one the coaching is about.
-      // Null until the core's tyre learner is confident, and always on Android.
-      // Not recorded in demo mode — the replay's tyre forces are synthesised from
-      // g, so the index there describes nothing a driver did. A tick with no value
-      // still carries the bin's earlier peak over, or overwriting the bin would
-      // drop it.
-      const lim = !metaRef.current.demoMode && typeof frontLimit === "number" && isFinite(frontLimit)
-        ? frontLimit : null;
-      const prevLim = buf.bins.get(binKey)?.frontLimit;
-      if (lim != null || typeof prevLim === "number") {
-        bin.frontLimit = Math.round(Math.max(lim ?? -Infinity, prevLim ?? -Infinity) * 100) / 100;
-      }
-      const before = buf.bins.size;
-      buf.bins.set(binKey, bin);
-      // Bump ONLY when a new bin lands. Overwriting the bin the car is currently
-      // inside doesn't add a sample, so it must not force a rebuild — see
-      // currentLap below, and recordedPath for the same pattern on the map.
-      if (buf.bins.size !== before) setBinVersion(v => v + 1);
-    }
-  }), [trackName]);
-
-  // Render-friendly snapshot of the in-progress lap, rebuilt only when the SET of
-  // bins actually changes — the same distinction `pathVersion` makes for the track
-  // outline, and for the same reason.
-  //
-  // This used to key on `tel.lapDistance`, which moves every telemetry tick, so a
-  // Map of up to ~700 bins was spread and sorted 30x/s on every tab. The cost was
-  // not the sort: the new array IDENTITY propagated into comparisonLap -> cs ->
-  // TelemetryStudio's `compareSamples`, whose `scales`, `paths` and read-out memos
-  // all key on it. That meant 18 buildPath calls (9 channels x main+ref), each
-  // walking ~700 samples and concatenating a 10-20 kB path string, plus 18 fresh
-  // SVG `d` attributes and a re-rasterise of six panels — 30 times a second, to
-  // redraw a trace that gains a point roughly 5 times a second.
-  //
-  // Keyed on the bin count, the newest sample is up to one bin (10 m) stale in the
-  // live view. That is the same trade recordedPath already makes.
-  const currentLap = useMemo(() => ({
-    samples: [...bufRef.current.bins.values()].sort((a, b) => a.dist - b.dist),
-  }), [binVersion, storedLaps]);
-
-  // Live mini-sector progress for the Live screen's S1/S2/S3 cards: each slice's
-  // duration once the car has cleared it (null while ahead/un-driven), plus the slice
-  // being driven now and the tyre worn — so the UI can colour past slices against the
-  // per-mini PBs and pulse the current one.
-  //
-  // A function rather than a memo, because only the LIVE tab reads it: as a hub memo
-  // keyed on lapPct/lapTime it put the hub back on the telemetry tick single-handed.
-  // The Live tab's own telemetry boundary calls it once per tick instead (see
-  // LiveTelemetry below), which is where that rate belongs. Stable identity, so it
-  // can be handed out as a prop without defeating a memo downstream.
-  const readLiveMini = useCallback(() => {
-    const b = bufRef.current;
-    const durations = [];
-    for (let m = 0; m < MINI_SECTORS; m++) {
-      const a = b.miniBound[m], c = b.miniBound[m + 1];
-      durations.push((a != null && c != null && c > a) ? c - a : null);
-    }
-    const { lapTime } = getTelemetry();
-    const driving = typeof lapTime === "number" && lapTime > 0;
-    return { durations, current: driving ? b.miniIdx : -1, tyre: b.lastTyre };
-  }, []);
-
-  const deleteLap = useCallback(id => {
-    setStoredLaps(prev => prev.filter(l => l.id !== id));
-    lapStore.deleteLap(id);
-  }, []);
-  // Archive every loaded lap: mark it hidden from the live Session-Laps view but
-  // keep it in memory AND in IndexedDB (archived) so history, trends and the
-  // dashboard still count it. Backs "Reset Session Laps" so a cleared panel STAYS
-  // cleared across restarts — a fresh sessionId alone only hid them until relaunch.
-  const archiveSessionLaps = useCallback(() => {
-    setStoredLaps(prev => prev.map(l => (l.archived ? l : { ...l, archived: true })));
-    const d = metaRef.current.driver;
-    if (d) lapStore.archiveLaps(d);
-  }, []);
-
-  // Merge a loaded session's laps into memory so they show in the Session Laps
-  // panel + Compare/Analytics. In-memory ONLY — not written to IndexedDB, so a
-  // reviewed session never pollutes the driver's persisted history / PBs, and a
-  // driver switch or restart clears it (the saved file is the durable copy). The
-  // caller re-tags each lap with a fresh id + the active sessionId first.
-  const loadSessionLaps = useCallback((laps) => {
-    if (!Array.isArray(laps) || !laps.length) return;
-    setStoredLaps(prev => [...prev, ...laps]);
-  }, []);
-
-  // Re-read a driver's persisted laps from IndexedDB. The driver-change effect
-  // above already does this on a switch; this covers writes made OUTSIDE the
-  // recorder (a profile import) that land under a driver whose identity hasn't
-  // propagated yet. Takes the driver explicitly — metaRef.current is only
-  // reassigned during render, so reading it right after setActiveDriver(target)
-  // in the import path returns the PREVIOUS driver and this would load their
-  // laps instead (racing the driver-change effect for the outcome).
-  const reloadLaps = useCallback((driver) => {
-    const d = driver ?? metaRef.current.driver;
-    if (!d) { setStoredLaps([]); return; }
-    lapStore.getLaps(d).then(setStoredLaps).catch(() => {});
-  }, []);
-
-  return { currentLap, readLiveMini, storedLaps, deleteLap, archiveSessionLaps, loadSessionLaps, reloadLaps };
-}
 
 // ─── TRACK MAP ────────────────────────────────────────────────────────────────
 // Project a world-position path into screen space and colour each segment via a
@@ -1354,7 +826,7 @@ function LiveTelemetry({ children }) {
 }
 
 // ─── MAIN APP ─────────────────────────────────────────────────────────────────
-export default function BoxBoxApp({ onOpenCalibrator }) {
+export default function BoxBoxApp({ onOpenCalibrator, changes = [], recoveryFailed = false }) {
   // UI state
   const [tab,        setTab]        = useState("dashboard");
   // The OUTERMOST Android back layer: with every modal closed, back walks out to
@@ -1443,7 +915,7 @@ export default function BoxBoxApp({ onOpenCalibrator }) {
   }, []);
   useEffect(() => {
     if (!fakeSynced) return; // still reading the core's startup state
-    localStorage.setItem("f1coach.fakeMode", fakeMode ? "1" : "0");
+    try { localStorage.setItem("f1coach.fakeMode", fakeMode ? "1" : "0"); } catch { /* use in memory */ }
     coreInvoke("set_fake_mode", { enabled: fakeMode });
   }, [fakeMode, fakeSynced]);
 
@@ -1491,7 +963,7 @@ export default function BoxBoxApp({ onOpenCalibrator }) {
     catch { return {}; }
   });
   useEffect(() => {
-    localStorage.setItem("f1coach.voicePrefs", JSON.stringify(voicePrefs));
+    try { localStorage.setItem("f1coach.voicePrefs", JSON.stringify(voicePrefs)); } catch { /* roster carries prefs */ }
   }, [voicePrefs]);
 
   // Active team skin — recolours the whole app by swapping CSS custom properties
@@ -1503,7 +975,7 @@ export default function BoxBoxApp({ onOpenCalibrator }) {
     return isSkin(s) ? s : DEFAULT_SKIN;
   });
   useEffect(() => {
-    localStorage.setItem("f1coach.skin", activeSkin);
+    try { localStorage.setItem("f1coach.skin", activeSkin); } catch { /* roster carries prefs */ }
     applySkin(activeSkin);
   }, [activeSkin]);
 
@@ -1514,20 +986,37 @@ export default function BoxBoxApp({ onOpenCalibrator }) {
   // Profiles are rich objects { name, number, team, color }; `activeDriver` stays
   // the NAME (the key laps are scoped by in IndexedDB). Old string[] rosters are
   // migrated on read so existing users keep their drivers + laps.
-  const [drivers, setDrivers] = useState(() => {
+  const [initialRoster] = useState(() => {
+    let drivers = [{ name: "You", number: "", team: "", color: LIVERY_COLORS[0] }];
+    let active = null;
     try {
+      active = localStorage.getItem("f1coach.activeDriver");
       const saved = JSON.parse(localStorage.getItem("f1coach.drivers") || "null");
       if (Array.isArray(saved) && saved.length) {
-        return saved.map((d, i) => typeof d === "string"
-          ? { name: d, number: "", team: "", color: LIVERY_COLORS[i % LIVERY_COLORS.length] }
-          : { number: "", team: "", color: LIVERY_COLORS[i % LIVERY_COLORS.length], ...d });
+        drivers = saved.map((d, i) => ({
+          number: "", team: "", color: LIVERY_COLORS[i % LIVERY_COLORS.length],
+          ...(typeof d === "string" ? { name: d } : d),
+        }));
       }
-    } catch { /* fall through to default */ }
-    return [{ name: "You", number: "", team: "", color: LIVERY_COLORS[0] }];
+    } catch { /* use defaults */ }
+    return lapStore.applyChanges(drivers, active, changes);
   });
-  const [activeDriver, setActiveDriver] = useState(() => localStorage.getItem("f1coach.activeDriver") || null);
-  useEffect(() => { localStorage.setItem("f1coach.drivers", JSON.stringify(drivers)); }, [drivers]);
-  useEffect(() => { if (activeDriver) localStorage.setItem("f1coach.activeDriver", activeDriver); }, [activeDriver]);
+  const [drivers, setDrivers] = useState(initialRoster.drivers);
+  const [activeDriver, setActiveDriver] = useState(initialRoster.activeDriver);
+  const [revision, setRevision] = useState(0);
+  const [pendingChange, setPendingChange] = useState(changes.at(-1)?.id);
+  const [rosterError, setRosterError] = useState(null);
+  useEffect(() => {
+    let cancelled = false;
+    lapStore.saveRoster(drivers, activeDriver, pendingChange).then(() => {
+      if (cancelled) return;
+      setRosterError(null);
+      if (pendingChange) setPendingChange(undefined);
+    }).catch(() => {
+      if (!cancelled) setRosterError("Could not save driver preferences. Free some storage and try again.");
+    });
+    return () => { cancelled = true; };
+  }, [drivers, activeDriver, pendingChange]);
   const driverNames = useMemo(() => drivers.map(d => d.name), [drivers]);
   const driverKey = driverNames.join("\u0000"); // stable dep: changes only when the roster's names do (NUL-joined so names can't collide)
   const activeDriverObj = useMemo(
@@ -1554,33 +1043,24 @@ export default function BoxBoxApp({ onOpenCalibrator }) {
       if (!cancelled) setAvatars(out);
     })();
     return () => { cancelled = true; };
-  }, [driverKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [driverKey, revision]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Per-driver settings: each profile remembers its own speed units, voice + team
   // skin. The live `units`/`voicePrefs`/`activeSkin` state is hydrated from the
   // active driver on switch and written back on edit. The global f1coach.* keys
   // remain the seed default a brand-new (or migrated, prefs-less) profile inherits.
-  const lastPrefsDriver = useRef(activeDriver);
-  // Hydrate the active driver's saved prefs into the live state when switching.
+  const lastPrefsDriver = useRef(null);
+  // Reapply preferences even when an import replaces the current name.
   useEffect(() => {
     if (!activeDriver) return;
     const p = driversRef.current.find(d => d.name === activeDriver)?.prefs;
-    if (p) {
-      if (p.units != null) setUnits(p.units);
-      if (p.tempUnits != null) setTempUnits(p.tempUnits);
-      if (p.voicePrefs != null) setVoicePrefs(p.voicePrefs);
-      if (isSkin(p.skin)) setActiveSkin(p.skin);
-    } else {
-      // A fresh (or migrated, prefs-less) profile must inherit the global seed
-      // defaults — NOT the previous driver's live values.
-      setUnits(localStorage.getItem("f1coach.units") || "km/h");
-      setTempUnits(localStorage.getItem("f1coach.tempUnits") || "°C");
-      try { setVoicePrefs(JSON.parse(localStorage.getItem("f1coach.voicePrefs") || "{}")); }
-      catch { setVoicePrefs({}); }
-      const s = localStorage.getItem("f1coach.skin");
-      setActiveSkin(isSkin(s) ? s : DEFAULT_SKIN);
-    }
-  }, [activeDriver]);
+    setUnits(p?.units ?? (localStorage.getItem("f1coach.units") || "km/h"));
+    setTempUnits(p?.tempUnits ?? (localStorage.getItem("f1coach.tempUnits") || "°C"));
+    try { setVoicePrefs(p?.voicePrefs ?? JSON.parse(localStorage.getItem("f1coach.voicePrefs") || "{}")); }
+    catch { setVoicePrefs({}); }
+    const s = p?.skin ?? localStorage.getItem("f1coach.skin");
+    setActiveSkin(isSkin(s) ? s : DEFAULT_SKIN);
+  }, [activeDriver, revision]);
   // Persist live units/voicePrefs/skin back onto the active driver — but skip the
   // switch tick, where they still hold the previous driver's values.
   useEffect(() => {
@@ -1595,70 +1075,6 @@ export default function BoxBoxApp({ onOpenCalibrator }) {
       return next;
     });
   }, [units, tempUnits, voicePrefs, activeSkin, activeDriver]);
-
-  // Sign a new driver from the Settings roster form (name + optional number/team/livery/photo).
-  const signDriver = useCallback(({ name, number, team, color, avatar } = {}) => {
-    const nm = (name || "").trim();
-    if (!nm) return;
-    setDrivers(prev => prev.some(d => d.name === nm) ? prev
-      : [...prev, { name: nm, number: (number || "").trim(), team: (team || "").trim(),
-          color: color || LIVERY_COLORS[prev.length % LIVERY_COLORS.length] }]);
-    setActiveDriver(nm);
-    if (avatar) { setAvatars(prev => ({ ...prev, [nm]: avatar })); lapStore.putAvatar(nm, avatar); }
-  }, []);
-  // Remove a driver (and their laps + photo). Guarded so the roster is never empty.
-  const deleteDriver = useCallback((name) => {
-    const nm = (name || "").trim();
-    const list = driversRef.current;
-    if (!nm || list.length <= 1 || !list.some(d => d.name === nm)) return;
-    setDrivers(prev => prev.filter(d => d.name !== nm));
-    setAvatars(prev => { const next = { ...prev }; delete next[nm]; return next; });
-    // Everything keyed by the driver's name goes with them. Track maps and
-    // downloaded references used to be left behind, so a new profile signed
-    // under the same name later inherited a stranger's saved circuits and refs.
-    lapStore.clearLaps(nm);
-    lapStore.deleteAvatar(nm);
-    lapStore.clearTrackMaps(nm);
-    lapStore.clearRefTraces(nm);
-  }, []);
-  // Edit an existing driver profile from the Settings roster. Name, number, team,
-  // livery and photo are all editable. Renaming re-files the driver's laps, photo
-  // and track maps in IndexedDB (lapStore.renameDriver) and follows the active
-  // selection so the cockpit stays on the same person. `avatar` is a data URL (new
-  // photo), null (removed) or undefined (left unchanged). Resolves true on success,
-  // false if the profile is gone or the new name collides with another one.
-  const editDriver = useCallback(async (originalName, { name, number, team, color, avatar } = {}) => {
-    const on = (originalName || "").trim();
-    const nm = (name || "").trim();
-    if (!on || !nm) return false;
-    const list = driversRef.current;
-    if (!list.some(d => d.name === on)) return false;
-    const renamed = nm !== on;
-    if (renamed && list.some(d => d.name === nm)) return false;
-
-    // Migrate stored data BEFORE touching React state, so the avatar-reload effect
-    // (which re-reads IndexedDB when the roster's names change) sees the new keys.
-    if (renamed) await lapStore.renameDriver(on, nm);
-
-    setDrivers(prev => {
-      const i = prev.findIndex(d => d.name === on);
-      if (i < 0) return prev;
-      const next = prev.slice();
-      next[i] = { ...prev[i], name: nm, number: (number || "").trim(), team: (team || "").trim(), color: color || prev[i].color };
-      return next;
-    });
-    if (renamed) {
-      if (activeDriver === on) setActiveDriver(nm);
-      setAvatars(prev => { const n = { ...prev }; if (n[on] != null) { n[nm] = n[on]; delete n[on]; } return n; });
-    }
-    // Apply an explicit photo change (against the final name). Untouched photos are
-    // left alone — a rename already moved them via renameDriver above.
-    if (avatar !== undefined) {
-      if (avatar) { setAvatars(prev => ({ ...prev, [nm]: avatar })); await lapStore.putAvatar(nm, avatar); }
-      else { setAvatars(prev => { const n = { ...prev }; delete n[nm]; return n; }); await lapStore.deleteAvatar(nm); }
-    }
-    return true;
-  }, [activeDriver]);
 
   // Connection state. Note what is NOT here: the live snapshot. It lives in
   // lib/telemetryStore.js, outside React, because as hub state it re-rendered
@@ -1703,7 +1119,7 @@ export default function BoxBoxApp({ onOpenCalibrator }) {
       setRefTraces(prev => [...restored, ...prev.filter(t => t.source !== "leaderboard")]);
     });
     return () => { cancelled = true; };
-  }, [activeDriver]);
+  }, [activeDriver, revision]);
 
   // The slow-moving telemetry facts this hub genuinely needs: which circuit, which
   // session type, which compound is on the car, the game's session UID and the
@@ -1724,13 +1140,77 @@ export default function BoxBoxApp({ onOpenCalibrator }) {
   // Lap recording reads the snapshot straight off the telemetry store, so
   // storedLaps is available to resolve the reference and comparison laps below.
   // Laps are saved under the active driver.
-  const { currentLap, readLiveMini, storedLaps, deleteLap, archiveSessionLaps, loadSessionLaps, reloadLaps } =
-    useLapRecorder(trackInfo?.name || loadedRefTrace?.meta?.track || null,
-      activeDriver, sessionId, sessionTypeLabel, fakeMode,
-      // Only pass the circuit id/slug when telemetry actually identified it — a
-      // name borrowed from a loaded reference trace is a display fallback, not
-      // proof of which circuit the car is on.
-      trackInfo ? (telId.trackId ?? -1) : -1, trackInfo?.slug || null);
+  const { currentLap, readLiveMini, storedLaps, deleteLap, archiveSessionLaps, loadSessionLaps,
+    writes, readError, retryRead, liveLapNumber, completedLap } = useLapRecorder({
+      trackName: trackInfo?.name || loadedRefTrace?.meta?.track || null,
+      driver: activeDriver, sessionId, sessionType: sessionTypeLabel, demoMode: fakeMode,
+      trackId: trackInfo ? (telId.trackId ?? -1) : -1, trackSlug: trackInfo?.slug || null,
+    }, revision);
+
+  // Sign a new driver from the Settings roster form (name + optional number/team/livery/photo).
+  const signDriver = useCallback(({ name, number, team, color, avatar } = {}) => {
+    const nm = (name || "").trim();
+    if (!nm) return;
+    setDrivers(prev => prev.some(d => d.name === nm) ? prev
+      : [...prev, { name: nm, number: (number || "").trim(), team: (team || "").trim(),
+          color: color || LIVERY_COLORS[prev.length % LIVERY_COLORS.length] }]);
+    setActiveDriver(nm);
+    if (avatar) { setAvatars(prev => ({ ...prev, [nm]: avatar })); lapStore.putAvatar(nm, avatar); }
+  }, []);
+  // Remove a driver (and their laps + photo). Guarded so the roster is never empty.
+  const deleteDriver = useCallback((name) => {
+    const nm = (name || "").trim();
+    const list = driversRef.current;
+    if (!nm || list.length <= 1 || !list.some(d => d.name === nm)) return;
+    try { writes.checkSaved(nm); } catch (error) { alert(error.message); return; }
+    setDrivers(prev => prev.filter(d => d.name !== nm));
+    setAvatars(prev => { const next = { ...prev }; delete next[nm]; return next; });
+    // Everything keyed by the driver's name goes with them. Track maps and
+    // downloaded references used to be left behind, so a new profile signed
+    // under the same name later inherited a stranger's saved circuits and refs.
+    lapStore.clearLaps(nm);
+    lapStore.deleteAvatar(nm);
+    lapStore.clearTrackMaps(nm);
+    lapStore.clearRefTraces(nm);
+  }, [writes]);
+  // Edit an existing driver profile from the Settings roster. Name, number, team,
+  // livery and photo are all editable. Renaming re-files the driver's laps, photo
+  // and track maps in IndexedDB (lapStore.renameDriver) and follows the active
+  // selection so the cockpit stays on the same person. `avatar` is a data URL (new
+  // photo), null (removed) or undefined (left unchanged). Resolves true on success,
+  // false if the profile is gone or the new name collides with another one.
+  const editDriver = useCallback(async (originalName, { name, number, team, color, avatar } = {}) => {
+    const on = (originalName || "").trim();
+    const nm = (name || "").trim();
+    if (!on || !nm) return false;
+    const list = driversRef.current;
+    const original = list.find(d => d.name === on);
+    if (!original) return false;
+    const renamed = nm !== on;
+    if (renamed && list.some(d => d.name === nm)) return false;
+
+    const updated = { ...original, name: nm, number: (number || "").trim(),
+      team: (team || "").trim(), color: color || original.color };
+    if (renamed) {
+      writes.checkSaved(on);
+      writes.checkSaved(nm);
+      const id = await lapStore.renameDriver(on, updated, avatar);
+      setPendingChange(id);
+      if (activeDriver === on) setActiveDriver(nm);
+    } else if (avatar !== undefined) {
+      if (avatar) await lapStore.putAvatar(nm, avatar);
+      else await lapStore.deleteAvatar(nm);
+    }
+    setDrivers(prev => prev.map(d => d.name === on ? updated : d));
+    setAvatars(prev => {
+      const next = { ...prev };
+      const photo = avatar === undefined ? prev[on] : avatar;
+      delete next[on];
+      if (photo) next[nm] = photo;
+      return next;
+    });
+    return true;
+  }, [activeDriver, writes]);
 
   // "Reset" the Session Laps panel. Archiving the current laps hides them from the
   // live Session-Laps / Analytics views permanently (the flag is persisted in
@@ -1755,50 +1235,26 @@ export default function BoxBoxApp({ onOpenCalibrator }) {
   const exportProfile = useCallback(async () => {
     const d = driversRef.current.find(x => x.name === activeDriver) || driversRef.current[0];
     if (!d) throw new Error("No driver to export.");
+    writes.checkSaved(d.name);
     return exportProfileFile(d);
-  }, [activeDriver]);
+  }, [activeDriver, writes]);
 
-  // Bring a parsed profile payload back into storage under `name`. `overwrite`
-  // wipes that driver's existing laps + track maps first (a clean restore);
-  // otherwise the profile is added as a new roster entry (a copy). After writing
-  // storage we merge the roster entry into React state, load the photo, make the
-  // profile active and re-read its laps (covers overwriting the current driver,
-  // where the recorder's driver-change effect wouldn't fire).
   const importProfile = useCallback(async (payload, { name, overwrite } = {}) => {
     const target = (name || payload?.driver?.name || "").trim();
-    if (!target) throw new Error("No driver name to import under.");
-    if (overwrite) {
-      await lapStore.clearLaps(target);
-      await lapStore.clearTrackMaps(target);
-      await lapStore.clearRefTraces(target);
-      await lapStore.deleteAvatar(target);
-    }
-    const entry = await importProfileData(payload, { name: target });
-    setDrivers(prev => {
-      const i = prev.findIndex(d => d.name === target);
-      const base = {
-        name: target,
-        number: entry.number,
-        team: entry.team,
-        color: entry.color || (i >= 0 ? prev[i].color : LIVERY_COLORS[prev.length % LIVERY_COLORS.length]),
-        ...(entry.prefs ? { prefs: entry.prefs } : {}),
-      };
-      if (i >= 0) { const next = prev.slice(); next[i] = { ...prev[i], ...base }; return next; }
-      return [...prev, base];
-    });
-    if (entry.avatar) setAvatars(prev => ({ ...prev, [target]: entry.avatar }));
-    else if (overwrite) setAvatars(prev => { const n = { ...prev }; delete n[target]; return n; });
+    const list = driversRef.current;
+    const existing = list.find(d => d.name === target);
+    if (existing && !overwrite) throw new Error("That name is already on the roster.");
+    writes.checkSaved(target);
+    const entry = await importProfileData(payload, { name: target, overwrite,
+      fallbackColor: existing?.color || LIVERY_COLORS[list.length % LIVERY_COLORS.length] });
+    const { name: driverName, number, team, color, prefs, changeId } = entry;
+    const driver = { name: driverName, number, team, color, prefs };
+    setDrivers(prev => lapStore.applyChanges(prev, null, [{ driver }]).drivers);
+    setPendingChange(changeId);
     setActiveDriver(target);
-    reloadLaps(target);
-    // The driver-change effect restores downloaded references, but it doesn't
-    // fire when the import overwrote the driver already active — re-read here.
-    // Idempotent with that effect (both replace every leaderboard ref wholesale).
-    lapStore.getRefTraces(target).then(rows => {
-      const restored = rows.map(r => ({ ...r.trace, id: r.key, source: "leaderboard" }));
-      setRefTraces(prev => [...restored, ...prev.filter(t => t.source !== "leaderboard")]);
-    });
+    setRevision(v => v + 1);
     return entry;
-  }, [reloadLaps]);
+  }, [writes]);
 
   // Auto-reset the Session Laps panel only when the drive moves to a different
   // circuit. Session type is deliberately NOT a trigger: staying on the same
@@ -2025,34 +1481,24 @@ export default function BoxBoxApp({ onOpenCalibrator }) {
       if (!cancelled) setSavedMapPath(p);
     });
     return () => { cancelled = true; };
-  }, [activeDriver, trackInfo?.slug]);
+  }, [activeDriver, trackInfo?.slug, revision]);
 
   // The outline actually drawn: prefer the saved (complete, stable) path so the map
   // never redraws mid-lap. The live recordedPath only feeds the save below and is
   // the fallback for a never-driven track (draws progressively that first lap).
   const mapPath = savedMapPath || recordedPath;
 
-  // Save / refresh the saved track map whenever a clean lap completes. The recorder
-  // only appends CLEAN laps to storedLaps (ghost/out/in/invalid laps are dropped),
-  // so any append here is a real timed lap. A driver switch replaces storedLaps in
-  // bulk — we rebaseline on that without saving, so only a freshly driven lap fires.
-  const mapSaveRef = useRef({ driver: null, len: 0 });
+  // Only a fresh finish can update the saved outline. Loading a profile,
+  // retrying a history read or importing a session must leave it untouched.
+  const lastMapped = useRef(null);
   useEffect(() => {
-    const base = mapSaveRef.current;
-    if (base.driver !== activeDriver) {
-      mapSaveRef.current = { driver: activeDriver, len: storedLaps.length };
-      return;
-    }
-    if (storedLaps.length <= base.len) return;
-    base.len = storedLaps.length;
-    const newest = storedLaps[storedLaps.length - 1];
-    if (!trackInfo?.slug || !activeDriver) return;
-    if (newest?.meta?.track !== trackName) return;       // lap belongs to another circuit
-    if (!recordedPath || recordedPath.length < 20) return; // outline not complete yet
-    const snapshot = recordedPath;
-    lapStore.putTrackMap(activeDriver, trackInfo.slug, trackName, snapshot);
-    setSavedMapPath(snapshot); // refresh the displayed outline at the lap boundary
-  }, [storedLaps, activeDriver, trackInfo?.slug, trackName, recordedPath]);
+    if (!completedLap || completedLap === lastMapped.current) return;
+    lastMapped.current = completedLap;
+    if (completedLap.meta.driver !== activeDriver || completedLap.meta.track !== trackName ||
+        !trackInfo?.slug || !recordedPath || recordedPath.length < 20) return;
+    lapStore.putTrackMap(activeDriver, trackInfo.slug, trackName, recordedPath);
+    setSavedMapPath(recordedPath);
+  }, [completedLap, activeDriver, trackInfo?.slug, trackName, recordedPath]);
 
   // Export a clean, shareable strategy map as a PNG: track outline + the
   // currently-selected colour-coded zones (honouring the live legend toggles) + a
@@ -2106,15 +1552,6 @@ export default function BoxBoxApp({ onOpenCalibrator }) {
   // them downstream.
   const referenceSources = useMemo(() => [...refTraces, ...sessionLaps], [refTraces, sessionLaps]);
   const sectorDists = useMemo(() => activeTrace?.meta?.sectors || EMPTY_ARR, [activeTrace]);
-
-  const liveLapNumber = useMemo(() => {
-    if (sessionId == null) return 1;
-    let max = 0;
-    for (const l of storedLaps) {
-      if (!l.archived && l.meta?.sessionId === sessionId) max = Math.max(max, l.lapNumber || 0);
-    }
-    return max + 1;
-  }, [storedLaps, sessionId]);
 
   // One labeler the coach uses everywhere a track distance would otherwise be
   // read out: corner/zone name inside a named zone, else the sector. Bound to the
@@ -2348,13 +1785,11 @@ export default function BoxBoxApp({ onOpenCalibrator }) {
     catch (err) { alert(err.message); return; }
 
     try {
-      const json = JSON.parse(text);
-      if (!json.meta || !json.samples) { alert("Invalid trace JSON — use the Trace Calibrator to export."); return; }
-      json.samples = sanitizeTraceSamples(json.samples); // clamp/round any out-of-range readings (gear 5.5, throttle -1)
+      const json = parseTrace(text);
       const id = crypto.randomUUID(); // UUID, not Date.now(): importing several traces at once would collide on ms
       setRefTraces(prev => [...prev, { ...json, id }]);
       setActiveTraceId(id);
-    } catch { alert("Could not parse JSON file."); }
+    } catch (error) { alert(error.message || "Could not load the trace."); }
   };
 
   const removeTrace = id => {
@@ -2850,6 +2285,8 @@ export default function BoxBoxApp({ onOpenCalibrator }) {
 
       </Suspense>
       </ErrorBoundary>
+      <LapSaveNotice writes={writes} readError={readError} retryRead={retryRead} exportLap={exportLapSafe}
+        rosterError={rosterError || (recoveryFailed && "Profile recovery unavailable. Reopen the app after storage is restored.")} />
 
       {/* Overlays get a boundary of their own, with no fallback: sharing the
           screens' one would blank the screen behind a modal for the frame its

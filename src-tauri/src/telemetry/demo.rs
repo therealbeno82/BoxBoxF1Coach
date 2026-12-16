@@ -222,6 +222,7 @@ impl Replay {
 
         // ── Session / lap identity ──
         l.session_uid = self.session_uid;
+        l.demo = true;
         l.track_id = s.track_id;
         l.track_length = s.track_length;
         l.session_type = s.session_type;

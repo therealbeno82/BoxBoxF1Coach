@@ -91,8 +91,6 @@ export const DEFAULT_FFB_SETTINGS = {
   speedDampingOn: false,
   speedDampingStrength: 0.50,
   brakeDamperOn: false,
-  testForce: 0.0,
-  testRumble: 0.0,
 };
 
 const SETTINGS_KEY = "f1coach.ffbSettings";
@@ -116,7 +114,9 @@ const REMOVED_KEYS = [
 ];
 
 const clean = (s) => {
-  const out = { ...s, testForce: 0, testRumble: 0 };
+  const out = { ...s };
+  delete out.testForce;
+  delete out.testRumble;
   for (const k of REMOVED_KEYS) delete out[k];
   return out;
 };
@@ -157,7 +157,6 @@ function loadProfiles() {
   }
 }
 
-const pushSettings = (s) => { if (ffbAvailable) invoke("set_ffb_settings", { settings: s }).catch(() => {}); };
 
 // The coach's brake points (lap fractions) for the Brake Marker effect. Sent
 // whether or not the effect is on — the engine only reads them while it is —
@@ -169,6 +168,15 @@ export const pushBrakeMarks = (fracs) => {
 };
 
 export function useFfbEngine() {
+  const [commandError, setCommandError] = useState("");
+  const reportError = useCallback((e) => setCommandError(String(e?.message || e)), []);
+  const pushSettings = useCallback((settings) => {
+    if (ffbAvailable) invoke("set_ffb_settings", { settings }).catch(reportError);
+  }, [reportError]);
+  const remember = useCallback((key, value) => {
+    try { localStorage.setItem(key, value); }
+    catch { setCommandError("Wheel settings could not be saved on this device."); }
+  }, []);
   const [settings, setSettingsState] = useState(loadSettings);
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
@@ -212,7 +220,7 @@ export function useFfbEngine() {
     let cancelled = false;
     pushSettings(settingsRef.current);
     if (ffbAvailable) {
-      invoke("set_ffb_enabled", { enabled }).catch(() => {});
+      invoke("set_ffb_enabled", { enabled }).catch(reportError);
       invoke("get_ffb_defaults").then((d) => {
         if (cancelled) return;
         const merged = clean({ ...DEFAULT_FFB_SETTINGS, ...d });
@@ -245,7 +253,6 @@ export function useFfbEngine() {
     refreshDevices();
   }, [status, devices, refreshDevices]);
 
-  const persist = (s) => localStorage.setItem(SETTINGS_KEY, JSON.stringify(clean(s)));
 
   // Side effects stay OUTSIDE the state updater (updaters must stay pure —
   // StrictMode double-invokes them); settingsRef always holds the latest value.
@@ -255,18 +262,20 @@ export function useFfbEngine() {
     // handler setting two keys) would otherwise each start from the same old
     // settings, and the first would be lost.
     settingsRef.current = next;
-    persist(next);
+    setCommandError("");
     pushSettings(next);
+    remember(SETTINGS_KEY, JSON.stringify(clean(next)));
     setSettingsState(next);
-  }, []);
+  }, [pushSettings, remember]);
 
   const applySettings = useCallback((s) => {
     const next = clean({ ...defaultsRef.current, ...upgrade(s) });
     settingsRef.current = next;
     setSettingsState(next);
-    persist(next);
+    setCommandError("");
     pushSettings(next);
-  }, []);
+    remember(SETTINGS_KEY, JSON.stringify(next));
+  }, [pushSettings, remember]);
 
   const resetSettings = useCallback(() => applySettings(defaultsRef.current), [applySettings]);
 
@@ -276,13 +285,19 @@ export function useFfbEngine() {
     catch { /* the error surfaces via ffb_status */ }
   }, []);
 
-  const closeDevice = useCallback(() => { if (ffbAvailable) invoke("close_ffb_device").catch(() => {}); }, []);
+  const closeDevice = useCallback(() => {
+    if (ffbAvailable) invoke("close_ffb_device").catch(reportError);
+  }, [reportError]);
 
   const setEnabled = useCallback((v) => {
     setEnabledState(v);
-    localStorage.setItem(ENABLED_KEY, v ? "1" : "0");
-    if (ffbAvailable) invoke("set_ffb_enabled", { enabled: v }).catch(() => {});
-  }, []);
+    setCommandError("");
+    if (ffbAvailable) invoke("set_ffb_enabled", { enabled: v }).catch((error) => {
+      setEnabledState(!v);
+      reportError(error);
+    });
+    remember(ENABLED_KEY, v ? "1" : "0");
+  }, [remember, reportError]);
 
   const resetPeak = useCallback(() => { if (ffbAvailable) invoke("reset_ffb_peak").catch(() => {}); }, []);
   // Forget the Auto collapse angle's learned tyre curve (a new car or circuit).
@@ -364,7 +379,7 @@ export function useFfbEngine() {
     settings, setSetting, applySettings, resetSettings,
     status, devices, refreshDevices,
     openDevice, closeDevice, resetPeak, relearnSlideAngle, exportTrace,
-    enabled, setEnabled,
+    enabled, setEnabled, commandError,
     profiles, activeProfile, dirty, saveProfileAs, saveActive, loadProfile, deleteProfile,
     // "Open" is not the same as "producing force" — another app acquiring the
     // wheel stops our effects behind a handle that stays valid. The engine's

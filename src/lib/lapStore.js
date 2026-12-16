@@ -15,7 +15,8 @@
 // roster but trivial here, and it keeps a driver's picture beside their laps.
 
 const DB_NAME = "f1coach";
-const DB_VERSION = 4;
+const DB_VERSION = 5;
+const CHANGES = "profileChanges";
 const STORE = "laps";
 const AVATAR_STORE = "avatars";
 const TRACKMAP_STORE = "trackmaps";
@@ -51,6 +52,11 @@ function openDb() {
       // v3: per-driver, per-track saved circuit outlines, keyed by "<driver>::<slug>".
       if (!db.objectStoreNames.contains(TRACKMAP_STORE)) {
         db.createObjectStore(TRACKMAP_STORE, { keyPath: "key" });
+      }
+      const maps = req.transaction.objectStore(TRACKMAP_STORE);
+      if (!maps.indexNames.contains("driver")) maps.createIndex("driver", "driver");
+      if (!db.objectStoreNames.contains(CHANGES)) {
+        db.createObjectStore(CHANGES, { keyPath: "id", autoIncrement: true });
       }
       // v4: reference traces downloaded from the online leaderboard, keyed by
       // "<driver>::<boardId>::<entryId>". Each version is a pure ADDITION — every
@@ -109,22 +115,19 @@ function refTraceTx(db, mode) {
   return db.transaction(REFTRACE_STORE, mode).objectStore(REFTRACE_STORE);
 }
 
-// All laps owned by `driver`, sorted oldest → newest (recordedAt). Resolves to []
-// on any failure so a storage hiccup degrades to "no history", never a crash.
+// A failed read must never be reported as a driver with no history.
 export async function getLaps(driver) {
   if (!driver) return [];
-  try {
-    const db = await openDb();
-    const laps = await new Promise((resolve, reject) => {
-      const req = tx(db, "readonly").index("driver").getAll(driver);
-      req.onsuccess = () => resolve(req.result || []);
-      req.onerror = () => reject(req.error);
-    });
-    return laps.sort((a, b) => (a.recordedAt || 0) - (b.recordedAt || 0));
-  } catch {
-    return [];
-  }
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const t = db.transaction(STORE, "readonly");
+    const req = t.objectStore(STORE).index("driver").getAll(driver);
+    t.oncomplete = () => resolve(req.result.sort(byDate));
+    t.onabort = () => reject(t.error || new Error("Lap history read failed."));
+  });
 }
+
+const byDate = (a, b) => (a.recordedAt || 0) - (b.recordedAt || 0);
 
 // Persist (or overwrite) a single lap. meta.driver must already name the owner.
 // Resolves true once the write has COMMITTED, false if it didn't — best-effort
@@ -144,28 +147,6 @@ export async function putLap(lap) {
     return true;
   } catch {
     return false;
-  }
-}
-
-// Persist many laps in ONE transaction — all of them or none. Resolves to the
-// number actually committed (0 when it failed, e.g. over quota), so a profile
-// import reports what it really wrote rather than the size of the file.
-export async function putLaps(laps) {
-  const valid = (laps || []).filter((l) => l?.id && l?.meta?.driver);
-  if (!valid.length) return 0;
-  try {
-    const db = await openDb();
-    await new Promise((resolve, reject) => {
-      const t = db.transaction(STORE, "readwrite");
-      const store = t.objectStore(STORE);
-      for (const l of valid) store.put(l);
-      t.oncomplete = () => resolve();
-      t.onerror = () => reject(t.error);
-      t.onabort = () => reject(t.error);
-    });
-    return valid.length;
-  } catch {
-    return 0;
   }
 }
 
@@ -324,30 +305,7 @@ export async function putTrackMap(driver, slug, track, path) {
   } catch { /* best-effort */ }
 }
 
-// Every saved circuit outline owned by `driver`, as portable rows
-// { slug, track, path, savedAt } (the composite key is dropped — it's rebuilt
-// from driver+slug on import). Used by the profile backup export. Resolves to []
-// on any failure, like the other readers.
-export async function getTrackMaps(driver) {
-  if (!driver) return [];
-  try {
-    const db = await openDb();
-    const all = await new Promise((resolve, reject) => {
-      const req = trackMapTx(db, "readonly").getAll();
-      req.onsuccess = () => resolve(req.result || []);
-      req.onerror = () => reject(req.error);
-    });
-    return all
-      .filter((r) => r?.driver === driver)
-      .map(({ slug, track, path, savedAt }) => ({ slug, track, path, savedAt }));
-  } catch {
-    return [];
-  }
-}
-
-// Delete every saved outline owned by `driver` — used when a profile import
-// overwrites an existing driver, so the incoming maps replace (not merge with)
-// the old ones.
+// Delete a removed driver’s saved outlines.
 export async function clearTrackMaps(driver) {
   if (!driver) return;
   try {
@@ -463,94 +421,112 @@ export async function clearRefTraces(driver) {
   } catch { /* ignore */ }
 }
 
-// ─── RENAME ─────────────────────────────────────────────────────────────────
-// Re-file every record owned by `oldName` under `newName` — used when a driver
-// profile is renamed in Settings. The driver name is the key their whole history
-// hangs off: laps (meta.driver), their avatar row (keyed by name) and every saved
-// track map (keyed by "<driver>::<slug>"). Moving all three keeps a renamed
-// driver's laps, photo and circuit outlines intact. Best-effort like the rest of
-// the store — a partial rename still leaves each record readable under whichever
-// name it landed on, never a crash.
-//
-// Every keyed-by-driver store has to be listed here. Adding one and forgetting
-// this function silently orphans its records on the next rename.
-export async function renameDriver(oldName, newName) {
-  if (!oldName || !newName || oldName === newName) return;
-  try {
-    const db = await openDb();
-    // Laps: rewrite meta.driver on each of the driver's laps (the id key is
-    // unchanged, so the record moves owners without being re-created).
-    await new Promise((resolve, reject) => {
-      const store = tx(db, "readwrite");
-      const req = store.index("driver").openCursor(oldName);
-      req.onsuccess = () => {
-        const cursor = req.result;
-        if (!cursor) return;                 // the transaction settles below
-        const rec = cursor.value;
-        if (rec?.meta) { rec.meta = { ...rec.meta, driver: newName }; cursor.update(rec); }
-        cursor.continue();
-      };
-      req.onerror = () => reject(req.error);
-      // Resolve on the TRANSACTION. Each update rewrites a whole lap record
-      // including its sample array, so a quota failure aborts and rolls every
-      // rename back — resolving on the cursor meant the profile was renamed in
-      // Settings while its entire history stayed under the old name, orphaned,
-      // and the catch below never saw it.
-      store.transaction.oncomplete = () => resolve();
-      store.transaction.onerror = () => reject(store.transaction.error);
-      store.transaction.onabort = () => reject(store.transaction.error);
-    });
-    // Avatar: copy the photo to the new key, then drop the old row.
-    const avatar = await getAvatar(oldName);
-    if (avatar) { await putAvatar(newName, avatar); await deleteAvatar(oldName); }
-    // Track maps and ref traces: re-key each "<old>::…" record to "<new>::…". If a
-    // record already exists at the target key (renaming onto a name that already
-    // has data), the OLD record is dropped rather than overwriting the existing
-    // one — an unconditional put would silently destroy it.
-    const rekey = async (txFn, keyFn) => {
-      // Existing keys for the new name (so we never clobber one).
-      const taken = new Set();
-      await new Promise((resolve, reject) => {
-        const store = txFn(db, "readonly");
-        const req = store.openCursor();
-        req.onsuccess = () => { const c = req.result; if (!c) { resolve(); return; } if (c.value?.driver === newName) taken.add(c.value.key); c.continue(); };
-        req.onerror = () => reject(req.error);
-      });
-      await new Promise((resolve, reject) => {
-        const store = txFn(db, "readwrite");
-        const req = store.openCursor();
-        req.onsuccess = () => {
-          const cursor = req.result;
-          if (!cursor) return;               // the transaction settles below
-          const rec = cursor.value;
-          if (rec?.driver === oldName) {
-            const nk = keyFn(rec);
-            if (!taken.has(nk)) {
-              store.put({ ...rec, key: nk, driver: newName });
-              // Claim the key as we go. `taken` was only ever seeded with the NEW
-              // name's existing keys, so two old records mapping to the same new
-              // key both passed and the second silently overwrote the first —
-              // reachable whenever the key's inputs are missing (a legacy
-              // trackmaps row with no slug, or a reftraces row with no
-              // boardId/entryId, which collapse every key to "<new>::undefined").
-              taken.add(nk);
-            }
-            cursor.delete();
-          }
-          cursor.continue();
-        };
-        req.onerror = () => reject(req.error);
-        store.transaction.oncomplete = () => resolve();
-        store.transaction.onerror = () => reject(store.transaction.error);
-        store.transaction.onabort = () => reject(store.transaction.error);
-      });
+// A profile read is one consistent snapshot. A replacement or rename reads
+// and changes all four stores in the same transaction. Request success alone
+// isn't a commit, and synchronous exceptions must explicitly abort queued work.
+const PROFILE_STORES = [STORE, AVATAR_STORE, TRACKMAP_STORE, REFTRACE_STORE];
+async function profileTransaction(owner, change) {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const t = change ? db.transaction([...PROFILE_STORES, CHANGES], "readwrite")
+                     : db.transaction(PROFILE_STORES, "readonly");
+    const laps = t.objectStore(STORE), avatars = t.objectStore(AVATAR_STORE);
+    const maps = t.objectStore(TRACKMAP_STORE), refs = t.objectStore(REFTRACE_STORE);
+    const keysOnly = !!change?.replacement;
+    const target = change?.driver.name;
+    const incoming = change && { from: change.replacement ? null : owner, driver: change.driver };
+    let result, failure;
+    t.onabort = () => reject(failure || t.error || new Error("Profile transaction aborted."));
+    t.oncomplete = () => resolve(result);
+    const abort = error => {
+      failure = error;
+      try { t.abort(); } catch { /* transaction already aborted */ }
     };
-    // Track maps: "<old>::<slug>" → "<new>::<slug>". The rec.driver guard skips
-    // freshly-put records the cursor may revisit, so this never loops.
-    await rekey(trackMapTx, (rec) => trackMapKey(newName, rec.slug));
-    // Downloaded reference traces: "<old>::<board>::<entry>" → "<new>::…".
-    // Without this a rename would leave the driver's saved references unreachable
-    // and they'd have to re-download every one.
-    await rekey(refTraceTx, (rec) => refTraceKey(newName, rec.boardId, rec.entryId));
-  } catch { /* best-effort */ }
+    const rows = store => keysOnly ? store.index("driver").getAllKeys(owner) : store.index("driver").getAll(owner);
+    try {
+      const l = rows(laps), m = rows(maps), r = rows(refs), a = avatars.get(owner);
+      const destination = change && target !== owner ? [
+        laps.index("driver").count(target), maps.index("driver").count(target),
+        refs.index("driver").count(target), avatars.count(target),
+      ] : [];
+      // Requests run in queue order. Issue every write synchronously in the
+      // final read callback while the transaction is still active.
+      (destination.at(-1) || a).onsuccess = () => {
+        try {
+          const existing = { laps: l.result, trackMaps: m.result, refTraces: r.result, avatar: a.result?.dataUrl ?? null };
+          if (!change) {
+            existing.laps.sort(byDate);
+            existing.refTraces.sort((x,y) => (y.savedAt || 0) - (x.savedAt || 0));
+            result = existing;
+            return;
+          }
+          if (destination.some(req => req.result) || (keysOnly && !change.overwrite &&
+              (l.result.length || m.result.length || r.result.length || a.result))) {
+            throw new Error("That name already has saved data. Choose another name or explicitly overwrite it.");
+          }
+          const data = change.replacement || existing;
+          const avatar = change.avatar === undefined ? data.avatar : change.avatar;
+          if (keysOnly) for (const id of l.result) laps.delete(id);
+          for (const row of m.result) maps.delete(keysOnly ? row : row.key);
+          for (const row of r.result) refs.delete(keysOnly ? row : row.key);
+          avatars.delete(owner);
+          for (const lap of data.laps) laps.put({ ...lap, meta: { ...lap.meta, driver: target } });
+          if (avatar) avatars.put({ driver: target, dataUrl: avatar });
+          for (const row of data.trackMaps) maps.put({ ...row, driver: target,
+            key: trackMapKey(target, row.slug), savedAt: row.savedAt ?? Date.now() });
+          for (const row of data.refTraces) refs.put({ ...row, driver: target,
+            key: refTraceKey(target, row.boardId, row.entryId), savedAt: row.savedAt ?? Date.now() });
+          const journal = t.objectStore(CHANGES).put(incoming);
+          journal.onsuccess = () => { result = journal.result; };
+        } catch (error) { abort(error); }
+      };
+    } catch (error) { abort(error); }
+  });
+}
+
+export function readProfile(name) {
+  return profileTransaction(name);
+}
+export function replaceProfile(driver, replacement, overwrite) {
+  return profileTransaction(driver.name, { driver, replacement, overwrite });
+}
+export function renameDriver(oldName, driver, avatar) {
+  if (!oldName || !driver?.name || oldName === driver.name) throw new Error("Invalid driver rename.");
+  return profileTransaction(oldName, { driver, avatar });
+}
+
+// localStorage and IndexedDB cannot share a transaction. Replay unacknowledged
+// roster edits before selecting the driver, including after a crash or quota
+// error. An acknowledgement cannot discard a newer, concurrent change.
+export async function pendingChanges() {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const t = db.transaction(CHANGES, "readonly");
+    const rows = t.objectStore(CHANGES).getAll();
+    t.oncomplete = () => resolve(rows.result);
+    t.onabort = () => reject(t.error || new Error("Could not read pending profile updates."));
+  });
+}
+
+export function applyChanges(drivers, activeDriver, changes) {
+  for (const { from, driver } of changes) {
+    const index = drivers.findIndex(d => d.name === (from || driver.name));
+    drivers = drivers.filter(d => d.name !== driver.name && d.name !== from);
+    drivers.splice(index < 0 ? drivers.length : index, 0, driver);
+    if (!from || activeDriver === from) activeDriver = driver.name;
+  }
+  return { drivers, activeDriver };
+}
+
+export async function saveRoster(drivers, activeDriver, through, storage = localStorage) {
+  storage.setItem("f1coach.drivers", JSON.stringify(drivers));
+  if (activeDriver) storage.setItem("f1coach.activeDriver", activeDriver);
+  if (!through) return;
+  const db = await openDb();
+  await new Promise((resolve, reject) => {
+    const t = db.transaction(CHANGES, "readwrite");
+    t.objectStore(CHANGES).delete(IDBKeyRange.upperBound(through));
+    t.oncomplete = () => resolve();
+    t.onabort = () => reject(t.error || new Error("Could not acknowledge saved profile."));
+  });
 }

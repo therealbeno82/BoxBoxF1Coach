@@ -18,11 +18,12 @@
 // unrelated lap that happens to share an id (same trick parseSessionLaps relies
 // on). Import supports two collision modes decided by the caller: bring the
 // profile in under a new name (a copy), or overwrite an existing driver's data —
-// the caller clears the old laps/maps first for a clean replace.
+// the database replaces all four data sets in one transaction.
 
 import * as lapStore from "./lapStore.js";
 import { saveJson, fileSafe } from "./lapExport.js";
-import { sanitizeTraceSamples } from "./traceSamples.js";
+import { validateProfile, cleanTrace } from "./imports.js";
+export { parseProfile as parseProfileFile } from "./imports.js";
 
 const PROFILE_KIND = "boxbox-profile";
 const PROFILE_VERSION = 1;
@@ -35,12 +36,8 @@ export async function exportProfile(d) {
   const name = (d?.name || "").trim();
   if (!name) throw new Error("No active driver to export.");
 
-  const [laps, avatar, trackMaps, refRows] = await Promise.all([
-    lapStore.getLaps(name),
-    lapStore.getAvatar(name),
-    lapStore.getTrackMaps(name),
-    lapStore.getRefTraces(name),
-  ]);
+  const { laps, avatar, trackMaps: maps, refTraces: refRows } = await lapStore.readProfile(name);
+  const trackMaps = maps.map(({ slug, track, path, savedAt }) => ({ slug, track, path, savedAt }));
   const refTraces = refRows.map(({ boardId, entryId, displayName, lapTime, trace, savedAt }) =>
     ({ boardId, entryId, displayName, lapTime, trace, savedAt }));
 
@@ -69,80 +66,21 @@ export async function exportProfile(d) {
   return saved ? payload.counts : null;
 }
 
-// Parse a profile file's text into its payload. Throws a readable message on
-// anything that isn't a profile backup, so the caller can surface it. Accepts
-// only files written by exportProfile (kind + driver.name required).
-export function parseProfileFile(text) {
-  let json;
-  try { json = JSON.parse(text); }
-  catch { throw new Error("Could not parse the file — it isn't valid JSON."); }
-
-  if (!json || json.kind !== PROFILE_KIND || !json.driver || !json.driver.name) {
-    throw new Error("Not an F1 Coach profile backup — use “Export Profile” to create one.");
-  }
-  return json;
-}
-
-// Write an imported `payload` into storage under `name` (the target driver name,
-// which the caller may have changed to avoid a collision). Overwriting is the
-// caller's job — it clears the target's existing laps/maps first — so this only
-// writes. Returns the roster entry the caller should merge into React state.
-export async function importProfile(payload, { name } = {}) {
-  const target = (name || payload?.driver?.name || "").trim();
+// Also validate direct callers that did not go through the file picker.
+export async function importProfile(payload, { name, overwrite = false, fallbackColor = null } = {}) {
+  const { driver: src, laps, trackMaps, refTraces, avatar = null } = validateProfile(payload);
+  const target = (name ?? src.name).trim();
   if (!target) throw new Error("No driver name to import under.");
-
-  // Laps: re-mint ids and re-own to the target so an import can never overwrite an
-  // unrelated existing lap. Keep the rest of each lap's stored shape intact, but
-  // clamp the samples the same way every other import path does — a profile file
-  // is just as hand-editable as a trace, and these laps can become references.
-  // Written in ONE transaction, and the count reported is what COMMITTED: one
-  // put per lap with errors swallowed used to report the file's size even when
-  // storage ran out halfway.
-  const laps = (Array.isArray(payload.laps) ? payload.laps : [])
-    .filter((l) => l && typeof l === "object")
-    .map((l) => ({
-      ...l,
-      id: `lap-${crypto.randomUUID()}`,
-      meta: { ...(l.meta || {}), driver: target },
-      ...(Array.isArray(l.samples) ? { samples: sanitizeTraceSamples(l.samples) } : {}),
-    }));
-  const lapsWritten = await lapStore.putLaps(laps);
-  if (laps.length && !lapsWritten) {
-    throw new Error("Couldn't write the laps — the app's storage may be full.");
-  }
-
-  // Avatar (putAvatar overwrites any existing photo for this name).
-  if (payload.avatar) await lapStore.putAvatar(target, payload.avatar);
-
-  // Track maps, re-keyed to the target driver.
-  const maps = Array.isArray(payload.trackMaps) ? payload.trackMaps : [];
-  for (const m of maps) {
-    if (m?.slug && Array.isArray(m.path) && m.path.length) {
-      await lapStore.putTrackMap(target, m.slug, m.track, m.path);
-    }
-  }
-
-  // Downloaded leaderboard references (absent from files made before they were
-  // backed up). Third-party data, so sanitised like a fresh download.
-  const refs = Array.isArray(payload.refTraces) ? payload.refTraces : [];
-  let refsWritten = 0;
-  for (const r of refs) {
-    if (!r?.boardId || !r?.entryId || !r?.trace || !Array.isArray(r.trace.samples)) continue;
-    const key = await lapStore.putRefTrace(target, {
-      boardId: r.boardId, entryId: r.entryId, displayName: r.displayName, lapTime: r.lapTime,
-      trace: { ...r.trace, samples: sanitizeTraceSamples(r.trace.samples) },
-    });
-    if (key) refsWritten++;
-  }
-
-  const src = payload.driver || {};
-  return {
-    name: target,
-    number: (src.number || "").trim(),
-    team: (src.team || "").trim(),
-    color: src.color || null,
-    prefs: src.prefs || null,
-    avatar: payload.avatar || null,
-    counts: { laps: lapsWritten, trackMaps: maps.length, refTraces: refsWritten },
+  const driver = {
+    name: target, number: (src.number || "").trim(), team: (src.team || "").trim(),
+    color: src.color || fallbackColor, prefs: src.prefs || null,
   };
+  const data = {
+    avatar, trackMaps,
+    laps: laps.map(lap => ({ ...cleanTrace(lap), id: "lap-" + crypto.randomUUID() })),
+    refTraces: refTraces.map(row => ({ ...row, trace: cleanTrace(row.trace) })),
+  };
+  const changeId = await lapStore.replaceProfile(driver, data, overwrite);
+  return { ...driver, avatar, changeId,
+    counts: { laps: laps.length, trackMaps: trackMaps.length, refTraces: refTraces.length } };
 }

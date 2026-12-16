@@ -200,8 +200,10 @@ pub struct FfbSettings {
     /// matches the lap being driven).
     pub brake_tick_on: bool,
     pub brake_tick_strength: f32,
-    // Diagnostics (not persisted in profiles by convention, but accepted here).
+    // Only the output loop may set these, while a momentary test is held.
+    #[serde(skip)]
     pub test_force: f32,
+    #[serde(skip)]
     pub test_rumble: f32,
 }
 

@@ -127,6 +127,7 @@ fn run_loop(shared: Arc<SharedTelemetry>, control: Arc<CoreControl>) {
             if !was_fake {
                 // Entering demo → start the recorded race from its first lap.
                 was_fake = true;
+                shared.reset_motion();
                 latest = Latest::default();
                 replay.reset();
                 last_demo_tick = std::time::Instant::now();
@@ -155,6 +156,11 @@ fn run_loop(shared: Arc<SharedTelemetry>, control: Arc<CoreControl>) {
         if socket.is_none() || want != bound_port {
             match bind(want) {
                 Ok(s) => {
+                    if bound_port != 0 {
+                        shared.reset_motion();
+                        ls = LoopState::default();
+                        latest = Latest::default();
+                    }
                     socket = Some(s);
                     bound_port = want;
                     shared.udp_port.store(want, Ordering::Relaxed);
@@ -220,6 +226,13 @@ fn handle_datagram(buf: &[u8], latest: &mut Latest, ls: &mut LoopState, shared: 
 
     // New session → the recorded peak lateral force no longer applies.
     if hdr.session_uid != ls.last_session_uid {
+        // A session packet and the first lap packet can arrive in either order.
+        // Never publish the previous race's distance or setup under the new UID.
+        if ls.last_session_uid != 0 {
+            shared.reset_motion();
+            *latest = Latest::default();
+            ls.drove_pit_lane = false;
+        }
         ls.last_session_uid = hdr.session_uid;
         stats.set_peak_lat_force(0.0);
     }

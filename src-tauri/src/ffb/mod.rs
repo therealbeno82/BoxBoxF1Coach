@@ -44,6 +44,7 @@ impl FfbSystem {
             gauges: ArcSwap::from_pointee(FfbGauges::default()),
             status: ArcSwap::from_pointee(FfbStatus::default()),
             enabled: AtomicBool::new(true),
+            test: Default::default(),
             cmd_tx: tx,
             running: running.clone(),
             trace: Mutex::new(FfbTrace::default()),

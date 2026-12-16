@@ -5,9 +5,7 @@ import ErrorBoundary, { CrashPanel } from "./components/ErrorBoundary.jsx";
 
 // The LAST-RESORT boundary. If the throw came from the shell itself there is no
 // working part of the UI left to return to, so the only honest offer is a
-// reload. The one thing worth saying plainly is that the laps are fine: a blank
-// app looks exactly like having lost them, and nothing in IndexedDB is touched
-// by a render error.
+// reload. An in-memory lap may still be waiting for a successful write.
 createRoot(document.getElementById("root")).render(
   <React.StrictMode>
     <ErrorBoundary
@@ -20,8 +18,8 @@ createRoot(document.getElementById("root")).render(
               The app stopped drawing and can't carry on. Reloading starts it
               again from scratch.
               <br /><br />
-              <strong>Your laps are safe</strong> — everything recorded is kept in
-              the app's own database, which a display error can't reach.
+              Saved laps stay in the app's database. Reloading can lose laps
+              that had not finished saving.
             </>
           )}
           error={error}

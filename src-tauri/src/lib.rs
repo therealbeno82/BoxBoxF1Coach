@@ -174,7 +174,29 @@ fn get_ffb_defaults() -> FfbSettings {
 #[cfg(desktop)]
 #[tauri::command]
 fn set_ffb_enabled(enabled: bool, handle: tauri::State<Arc<FfbHandle>>) {
+    if !enabled {
+        handle.test.cancel();
+    }
     handle.enabled.store(enabled, Ordering::Relaxed);
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+fn ffb_test(action: &str, id: u32, handle: tauri::State<Arc<FfbHandle>>) -> Result<(), String> {
+    if action == "stop" {
+        handle.test.cancel();
+        return Ok(());
+    }
+    if !handle.enabled.load(Ordering::Relaxed) || !handle.status.load().healthy {
+        return Err("Enable force feedback and connect a wheel first.".into());
+    }
+    match action {
+        "force" | "rumble" => handle.test.start(id, action == "rumble", now_ms()),
+        "renew" if handle.test.renew(id, now_ms()) => {}
+        "renew" => return Err("Wheel test ended. Release and press again.".into()),
+        _ => return Err("Unknown wheel test.".into()),
+    }
+    Ok(())
 }
 
 /// Reset the "peak lateral force this session" tracker (Auto Max Force panel).
@@ -419,6 +441,7 @@ pub fn run() {
             set_ffb_settings,
             get_ffb_defaults,
             set_ffb_enabled,
+            ffb_test,
             reset_ffb_peak,
             relearn_ffb_slide_angle,
             set_ffb_marks,

@@ -1,4 +1,5 @@
-import { useState, lazy, Suspense } from "react";
+import { useEffect, useState, lazy, Suspense } from "react";
+import { pendingChanges } from "./lib/lapStore.js";
 import BoxBoxApp from "./BoxBoxApp.jsx";
 import { isAndroid } from "./lib/env.js";
 import { ViewportProvider } from "./hooks/useViewport.jsx";
@@ -26,13 +27,25 @@ export default function App() {
   // throw away calibration work in progress. That is the one thing the old
   // mounted-from-boot arrangement got right, and it costs nothing to keep.
   const [calibratorUsed, setCalibratorUsed] = useState(false);
+  // Recover committed profile edits before the recorder picks a driver.
+  const [recovery, setRecovery] = useState(null);
+  useEffect(() => {
+    let cancelled = false;
+    pendingChanges().then(changes => {
+      if (!cancelled) setRecovery({ changes });
+    }).catch(() => {
+      if (!cancelled) setRecovery({ recoveryFailed: true });
+    });
+    return () => { cancelled = true; };
+  }, []);
+  if (!recovery) return null;
 
   const openCalibrator = () => { setCalibratorUsed(true); setMode("calibrator"); };
 
   return (
     <ViewportProvider>
       <div style={{ display: mode === "coach" ? "contents" : "none" }}>
-        <BoxBoxApp onOpenCalibrator={isAndroid ? null : openCalibrator} />
+        <BoxBoxApp {...recovery} onOpenCalibrator={isAndroid ? null : openCalibrator} />
       </div>
       {!isAndroid && calibratorUsed && (
         <div style={{ display: mode === "calibrator" ? "contents" : "none" }}>

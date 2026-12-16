@@ -145,6 +145,7 @@ pub struct Latest {
     /// The game's per-session UID (from every packet header) — the UI keys its
     /// drive "session" on this so a pause/resume never resets the session.
     pub session_uid: u64,
+    pub demo: bool,
     /// The online `m_gamePaused` flag from the Session packet. Sticky until the
     /// next Session packet updates it; forwarded to the UI so the coach can mute
     /// track cues while the game is paused (a pause otherwise replays cues).
@@ -231,6 +232,7 @@ impl Default for Latest {
             sector2_start: 0.0,
             sector3_start: 0.0,
             session_uid: 0,
+            demo: false,
             game_paused: false,
             world_x: None,
             world_y: None,
@@ -378,6 +380,7 @@ pub const FFB_FRAME_HISTORY: usize = 4;
 #[cfg_attr(mobile, allow(dead_code))]
 #[derive(Clone, Copy, Default)]
 pub struct FfbFrames {
+    pub source: u64,
     frames: [FfbFrame; FFB_FRAME_HISTORY],
 }
 
@@ -453,6 +456,7 @@ pub struct Snapshot {
     pub sector3Pct: f32,
     /// Stringified u64 — a raw u64 can exceed JS Number.MAX_SAFE_INTEGER.
     pub sessionUid: String,
+    pub demo: bool,
     /// True while the game is paused (Session packet `m_gamePaused`) — the UI
     /// mutes real-time track cues so a pause doesn't replay them.
     pub gamePaused: bool,
@@ -547,6 +551,7 @@ impl Snapshot {
                 2.0 / 3.0
             },
             sessionUid: l.session_uid.to_string(),
+            demo: l.demo,
             gamePaused: l.game_paused,
             worldX: l.world_x,
             worldY: l.world_y,
@@ -820,15 +825,23 @@ impl SharedTelemetry {
         self.ffb_frame.store(Arc::new(next));
     }
 
+    /// Drop in-flight physics frames without resetting the sequence counter.
+    /// The source generation also invalidates the output thread's local knots.
+    pub fn reset_motion(&self) {
+        let source = self.ffb_frame.load().source.wrapping_add(1);
+        self.ffb_frame.store(Arc::new(FfbFrames { source, ..Default::default() }));
+        let _ = self.stats.take_front_limit();
+    }
+
     /// Forget everything the demo replay left behind. Entering demo starts from a
     /// clean `Latest`; leaving it used to keep the replay's Singapore track id,
     /// setup, lap data, fuel and wear in the snapshot until real packets happened
     /// to overwrite each field — the Session and Setup packets only come every
     /// ~500 ms, so the first live snapshots mixed the two. The FFB-facing stats go
-    /// back to their defaults for the same reason. The last FFB frame is left in
-    /// place: it stops advancing, which the engine already treats as frozen, and
-    /// replacing it would hand the predictor a fresh all-zero knot.
+    /// back to their defaults for the same reason. Empty history has sequence
+    /// zero so the consumer won't interpret it as a fresh physics frame.
     pub fn reset_after_demo(&self) {
+        self.reset_motion();
         let fresh = Latest::default();
         self.got_packet.store(false, Ordering::Relaxed);
         let s = &self.stats;
@@ -1006,12 +1019,22 @@ mod tests {
         l.track_id = 12;
         l.track_length = 4940;
         l.lap_distance = 2000.0;
+        l.demo = true;
         shared.publish(&l);
+        shared.publish_ffb_frame(&l, None, 1, 1.0);
+        let old_source = shared.ffb_frame.load().source;
+        let old_seq = shared.ffb_frame.load().newest().seq;
+        assert!(shared.ui.load().demo);
         shared.stats.session_type.store(13, Ordering::Relaxed);
         assert_eq!(shared.ui.load().trackId, 12);
 
         shared.reset_after_demo();
         let snap = shared.ui.load();
+        assert!(!snap.demo);
+        assert_ne!(shared.ffb_frame.load().source, old_source);
+        assert_eq!(shared.ffb_frame.load().since(0).count(), 0);
+        shared.publish_ffb_frame(&Latest::default(), None, 2, 1.01);
+        assert_eq!(shared.ffb_frame.load().since(old_seq).count(), 1);
         assert_eq!(snap.trackId, Latest::default().track_id as i32);
         assert_eq!(snap.lapDistance, 0.0);
         assert!(!shared.got_packet.load(Ordering::Relaxed));
